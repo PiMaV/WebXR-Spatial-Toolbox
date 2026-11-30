@@ -25,7 +25,12 @@ Baseline: Quest3-WebXR-AprilTag v1.9.0 (`11064e1`). The reference tree was not m
 | Site root | `http://127.0.0.1:8791/examples/boot-check.html`: worker ready, rigs 350–352, library `http://127.0.0.1:8791/apriltag/src/index.mjs`. `quest.html?boot=1` set `questModule=loaded`. |
 | Project subpath | `http://127.0.0.1:8792/WebXR-Spatial-Toolbox/examples/boot-check.html`: same, with `/WebXR-Spatial-Toolbox/apriltag/` in the worker, WASM init, and rig URLs. `quest.html?boot=1` set `questModule=loaded`. |
 
-Public entry after Pages is built: `https://pimav.github.io/WebXR-Spatial-Toolbox/examples/quest.html`. The headset check uses that URL. `q3.mess.engineering` is unchanged.
+Public entry: `https://pimav.github.io/WebXR-Spatial-Toolbox/examples/quest.html`. The headset check uses that URL. `q3.mess.engineering` is unchanged.
+
+| Check | Result |
+|---|---|
+| Deployed boot check | `https://pimav.github.io/WebXR-Spatial-Toolbox/examples/boot-check.html` returned `ok`. Worker `…/apriltag/src/detector-worker.js` posted `ready` (WASM initialized). Rig `…/apriltag/rigs/ms-qr-main-l.json`, IDs 350, 351, 352. |
+| Deployed module | `examples/quest.html?boot=1` set `questModule=loaded`. |
 
 ## Profile
 
