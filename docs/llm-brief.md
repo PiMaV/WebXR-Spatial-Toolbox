@@ -8,13 +8,13 @@ Quest 3 spatial application. One XR session and one render loop. Tracking and L 
 - Do not own focus ROIs or `buildScanFocusRois`. Call `createScanPolicy`. Pass stage (`calibrating`, `locking`, `scan`, `idle`), fast-scan, and one target per loose tag (`displayPoseL` is the live display pose, not the lock snapshot). The library decides the window, rate, and decimation.
 - Keep perimeter geometry in `src/perimeter-fence.mjs` (`orderedVertices`, `snapshot`). Draw the forcefield from that polygon in `examples/quest.mjs`.
 - Show calibration phase from `assistant.state()` and call the assistant actions. Do not own the fit.
-- Keep `examples/quest.html` and `examples/boot-check.html` on relative import-map URLs (`../apriltag/src/index.mjs`). Worker, WASM, and rig URLs follow the library module. The same page must work at `https://pimav.github.io/WebXR-Spatial-Toolbox/examples/quest.html` and later at a site root `/examples/quest.html`.
+- Keep `examples/quest.html` and `examples/boot-check.html` on relative import-map URLs (`../apriltag/src/index.mjs`). Worker, WASM, and rig URLs follow the library module. The same page is served at the site root `https://q3.mess.engineering/examples/quest.html`.
 
 ## Do not
 
 - Edit files under `apriltag/` by hand. Rebuild with `node scripts/vendor-core.mjs`. That script copies commit `2cc273654baa2f2aff0b1ad55c130a2273196da6` from a clean `release/v2` worktree and refuses any other HEAD.
 - Point the import map at `/apriltag/` or any other origin-root path. A GitHub Pages project site is not the host root.
-- Add a `CNAME` for `q3.mess.engineering` in this repo. That host stays on the AprilTag Pages site until a later cutover.
+- Point `q3.mess.engineering` at anything other than this Pages site. DNS is already a CNAME to `pimav.github.io`. The `CNAME` file in this repo is what publishes that host.
 - Reset `localStorage` key `webxr-apriltag/v1/` on a shared origin before a comparison. Fresh calibration belongs in a separate browser profile.
 
 ## Paths

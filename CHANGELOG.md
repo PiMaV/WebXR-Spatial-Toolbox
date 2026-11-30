@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Changed
+
+- The public demo is served at `https://q3.mess.engineering/`. Pages for that host publishes this repository.
+
 ## [0.2.0] - 2026-11-30
 
 ### Added
