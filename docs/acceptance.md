@@ -31,6 +31,7 @@ Public entry: `https://q3.mess.engineering/examples/quest.html`. The headset che
 |---|---|
 | Deployed boot check | `https://pimav.github.io/WebXR-Spatial-Toolbox/examples/boot-check.html` returned `ok`. Worker `…/apriltag/src/detector-worker.js` posted `ready` (WASM initialized). Rig `…/apriltag/rigs/ms-qr-main-l.json`, IDs 350, 351, 352. |
 | Deployed module | `examples/quest.html?boot=1` set `questModule=loaded`. |
+| Live domain | `https://q3.mess.engineering/` is the Spatial Toolbox homepage. `examples/boot-check.html` returned `ok`. Worker `https://q3.mess.engineering/apriltag/src/detector-worker.js` posted `ready` (WASM initialized). Rig `https://q3.mess.engineering/apriltag/rigs/ms-qr-main-l.json`, IDs 350, 351, 352. |
 
 ## Profile
 
