@@ -50,7 +50,7 @@
   <script type="importmap">
   {
     "imports": {
-      "@pimav/webxr-apriltag": "/apriltag/src/index.mjs"
+      "@pimav/webxr-apriltag": "../apriltag/src/index.mjs"
     }
   }
   </script>
@@ -496,7 +496,7 @@
         <span class="brand-sub">Quest 3 AR · <span id="appVersion">…</span></span>
       </div>
 
-      <a class="top-link" href="/apriltag/examples/target.html">1:1 Targets</a>
+      <a class="top-link" href="../apriltag/examples/target.html">1:1 Targets</a>
     </div>
   </header>
 
@@ -509,12 +509,12 @@
         <h2>Start this in AR</h2>
         <p>Immersive AR is not available in this browser. Without a Quest 3 there is no point in continuing here – open this page in the <strong>Meta Quest Browser</strong> to start. If you just want a look at the targets first, pick the one that fits your display:</p>
         <div class="angle-options">
-          <a class="angle-opt" href="/apriltag/examples/target.html" target="_blank" rel="noopener">
-            <img src="/apriltag/print/sheet_A4_eb_mess_icu_en_full_pieces_preview.png" alt="">
+          <a class="angle-opt" href="../apriltag/examples/target.html" target="_blank" rel="noopener">
+            <img src="../apriltag/print/sheet_A4_eb_mess_icu_en_full_pieces_preview.png" alt="">
             <strong>Screen</strong><span>Monitor wider than a DIN A4 sheet · IDs 350–352</span>
           </a>
-          <a class="angle-opt" href="/apriltag/examples/target.html?mode=tablet" target="_blank" rel="noopener">
-            <img src="/apriltag/print/tablet_200x150mm_370_371_372_preview.png" alt="">
+          <a class="angle-opt" href="../apriltag/examples/target.html?mode=tablet" target="_blank" rel="noopener">
+            <img src="../apriltag/print/tablet_200x150mm_370_371_372_preview.png" alt="">
             <strong>Tablet</strong><span>Display smaller than a DIN A4 sheet · IDs 370–372</span>
           </a>
         </div>
@@ -525,8 +525,8 @@
         <h2>⚠ You need the L-angle first</h2>
         <p>AR needs the printed AprilTag <strong>L-angle</strong> as its reference. Have one of these ready on the table before you start:</p>
         <ul>
-          <li><strong>Screen</strong> (monitor wider than a DIN A4 sheet, IDs 350–352) · <a href="/apriltag/examples/target.html" target="_blank" rel="noopener">open 1:1</a> – you can print it from there</li>
-          <li><strong>Tablet</strong> (display smaller than a DIN A4 sheet, IDs 370–372) · <a href="/apriltag/examples/target.html?mode=tablet" target="_blank" rel="noopener">open 1:1</a></li>
+          <li><strong>Screen</strong> (monitor wider than a DIN A4 sheet, IDs 350–352) · <a href="../apriltag/examples/target.html" target="_blank" rel="noopener">open 1:1</a> – you can print it from there</li>
+          <li><strong>Tablet</strong> (display smaller than a DIN A4 sheet, IDs 370–372) · <a href="../apriltag/examples/target.html?mode=tablet" target="_blank" rel="noopener">open 1:1</a></li>
         </ul>
         <p>The right angle is detected automatically.</p>
         <button type="button" id="angleAck" class="btn-secondary">✓ I have the angle · Enter AR →</button>
@@ -537,7 +537,7 @@
         <button id="end" class="btn-secondary" disabled hidden>Exit AR</button>
       </div>
 
-      <p class="angle-note">Need the L-angle? <a href="/apriltag/examples/target.html" target="_blank" rel="noopener">Screen (larger than A4)</a> · <a href="/apriltag/examples/target.html?mode=tablet" target="_blank" rel="noopener">Tablet (smaller)</a></p>
+      <p class="angle-note">Need the L-angle? <a href="../apriltag/examples/target.html" target="_blank" rel="noopener">Screen (larger than A4)</a> · <a href="../apriltag/examples/target.html?mode=tablet" target="_blank" rel="noopener">Tablet (smaller)</a></p>
       <p id="status" role="status">Loading…</p>
       <p class="exit-hint">Exit AR anytime: Right-hand Meta gesture (palm toward you + pinch), or hold Left Thumbstick / <code>B</code> / <code>Y</code> for 1.4 s.</p>
 

@@ -15,6 +15,18 @@ Baseline: Quest3-WebXR-AprilTag v1.9.0 (`11064e1`). The reference tree was not m
 
 `npm test` does not replace the browser load. The browser load does not replace the headset.
 
+## Standalone site
+
+`examples/quest.html` loads `../apriltag/src/index.mjs`. That runtime is commit `2cc273654baa2f2aff0b1ad55c130a2273196da6`, copied by `node scripts/vendor-core.mjs`.
+
+| Check | Result |
+|---|---|
+| `npm test` against `file:./apriltag` | 87 passed, 0 failed. Resolved library `2.0.0` / `prepared`. |
+| Site root | `http://127.0.0.1:8791/examples/boot-check.html`: worker ready, rigs 350–352, library `http://127.0.0.1:8791/apriltag/src/index.mjs`. `quest.html?boot=1` set `questModule=loaded`. |
+| Project subpath | `http://127.0.0.1:8792/WebXR-Spatial-Toolbox/examples/boot-check.html`: same, with `/WebXR-Spatial-Toolbox/apriltag/` in the worker, WASM init, and rig URLs. `quest.html?boot=1` set `questModule=loaded`. |
+
+Public entry after Pages is built: `https://pimav.github.io/WebXR-Spatial-Toolbox/examples/quest.html`. The headset check uses that URL. `q3.mess.engineering` is unchanged.
+
 ## Profile
 
 Not run against the Quest. `https://lab.ole.icu` is one origin, so `/ref`, `/apriltag`, and `/toolbox` share `localStorage` key `webxr-apriltag/v1/`.

@@ -1,0 +1,54 @@
+{
+  "name": "@pimav/webxr-apriltag",
+  "version": "2.0.0",
+  "description": "AprilTag detection, L-angle registration, and metric tag poses for WebXR on Meta Quest 3. Prepared as 2.0.0; not published.",
+  "type": "module",
+  "private": true,
+  "license": "Apache-2.0",
+  "types": "./types/index.d.ts",
+  "homepage": "https://q3.mess.engineering/",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/PiMaV/Quest3-WebXR-AprilTag.git"
+  },
+  "exports": {
+    ".": {
+      "types": "./types/index.d.ts",
+      "import": "./src/index.mjs"
+    },
+    "./detector-worker.js": "./src/detector-worker.js",
+    "./calibration-worker.mjs": "./src/calibration-worker.mjs",
+    "./rigs/ms-qr-main-l.json": "./rigs/ms-qr-main-l.json",
+    "./rigs/ms-qr-tablet-l.json": "./rigs/ms-qr-tablet-l.json",
+    "./rigs/ms-qr-independent-tools.json": "./rigs/ms-qr-independent-tools.json",
+    "./vendor/apriltag/*": "./vendor/apriltag/*"
+  },
+  "files": [
+    "index.html",
+    "src",
+    "types",
+    "vendor",
+    "rigs",
+    "print",
+    "examples",
+    "docs/interface.md",
+    "docs/architecture.md",
+    "docs/markers.md",
+    "docs/benchmarks.md",
+    "docs/llm-brief.md",
+    "docs/hosting.md",
+    "CHANGELOG.md",
+    "LICENSE",
+    "README.md",
+    "THIRD_PARTY_NOTICES.md"
+  ],
+  "scripts": {
+    "test": "node --test --experimental-test-isolation=none tests/*.test.mjs",
+    "serve": "node scripts/serve.mjs",
+    "serve:lan": "node scripts/serve.mjs --host 0.0.0.0 --port 8765",
+    "serve:candidate": "node scripts/serve-candidate.mjs"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

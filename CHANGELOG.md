@@ -6,6 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-11-30
+
+### Added
+
+- Public demo. The Quest page loads a vendored `@pimav/webxr-apriltag` runtime from commit `2cc273654baa2f2aff0b1ad55c130a2273196da6`, including the detector worker, WASM, rigs, licenses, and 1:1 targets. `node scripts/vendor-core.mjs` rebuilds that snapshot and refuses any other commit.
+- `examples/quest.html` resolves the library, targets, and print previews relative to the page, so the same file works under a GitHub Pages project path and later at a site root.
+
+### Changed
+
+- Node tests resolve `@pimav/webxr-apriltag` from `./apriltag` instead of a sibling checkout.
+
 ## [0.1.4] - 2026-11-29
 
 ### Added

@@ -1,6 +1,6 @@
 # LLM brief
 
-Quest 3 spatial application. One XR session and one render loop. Tracking and L calibration are `@pimav/webxr-apriltag`, loaded by the import map in `examples/quest.html` from `/apriltag/src/index.mjs`. There is no second AprilTag WASM in this folder.
+Quest 3 spatial application. One XR session and one render loop. Tracking and L calibration are `@pimav/webxr-apriltag`. The published site vendors that runtime; this repo does not keep a second detector implementation.
 
 ## Do
 
@@ -8,26 +8,37 @@ Quest 3 spatial application. One XR session and one render loop. Tracking and L 
 - Do not own focus ROIs or `buildScanFocusRois`. Call `createScanPolicy`. Pass stage (`calibrating`, `locking`, `scan`, `idle`), fast-scan, and one target per loose tag (`displayPoseL` is the live display pose, not the lock snapshot). The library decides the window, rate, and decimation.
 - Keep perimeter geometry in `src/perimeter-fence.mjs` (`orderedVertices`, `snapshot`). Draw the forcefield from that polygon in `examples/quest.mjs`.
 - Show calibration phase from `assistant.state()` and call the assistant actions. Do not own the fit.
+- Keep `examples/quest.html` and `examples/boot-check.html` on relative import-map URLs (`../apriltag/src/index.mjs`). Worker, WASM, and rig URLs follow the library module. The same page must work at `https://pimav.github.io/WebXR-Spatial-Toolbox/examples/quest.html` and later at a site root `/examples/quest.html`.
 
 ## Do not
 
-- Copy `src/tag-in-l.mjs`, the detector worker, or `vendor/apriltag`.
-- Read or write Quest3-WebXR-AprilTag at runtime. Naming it in the changelog and `docs/acceptance.md` is fine.
-- Reset `localStorage` key `webxr-apriltag/v1/` on `https://lab.ole.icu` before a comparison with the reference. The three URL prefixes share that origin. Fresh calibration belongs in a separate browser profile.
+- Edit files under `apriltag/` by hand. Rebuild with `node scripts/vendor-core.mjs`. That script copies commit `2cc273654baa2f2aff0b1ad55c130a2273196da6` from a clean `release/v2` worktree and refuses any other HEAD.
+- Point the import map at `/apriltag/` or any other origin-root path. A GitHub Pages project site is not the host root.
+- Add a `CNAME` for `q3.mess.engineering` in this repo. That host stays on the AprilTag Pages site until a later cutover.
+- Reset `localStorage` key `webxr-apriltag/v1/` on a shared origin before a comparison. Fresh calibration belongs in a separate browser profile.
 
 ## Paths
 
-- Entry: `examples/quest.html`
+- Public home: `index.html` → `examples/quest.html`
 - Session: `examples/quest.mjs`
+- Vendored runtime: `apriltag/` (`PROVENANCE.json` records the core commit and `node scripts/vendor-core.mjs`)
 - Perimeter geometry: `src/perimeter-fence.mjs`
-- Pose contract: `../WebXR-AprilTag/docs/interface.md`
-- Controls carried over from the reference: `docs/controls.md`
+- Pose contract: `apriltag` sources and `docs/markers.md`
 - Headset checklist: `docs/acceptance.md`
 
 ## Run
 
-With the lab server: `npm run serve:lab` (adds `/ref`) or `npm run serve:new` (only `/apriltag` and `/toolbox`).
+Tests use the vendored runtime (`package.json` dependency `file:./apriltag`):
 
-Quest: `https://lab.ole.icu/toolbox/examples/quest.html`
+```
+npm test
+```
 
-Tests: `npm test` (needs the sibling WebXR-AprilTag folder).
+Pages serves this repository root. Local static check, from this directory:
+
+```
+python3 -m http.server 8791 --bind 127.0.0.1
+node scripts/browser-boot.mjs http://127.0.0.1:8791/examples/boot-check.html
+```
+
+`workerReady` in that report means the detector worker finished WASM init. Rig ids must be `350,351,352`.

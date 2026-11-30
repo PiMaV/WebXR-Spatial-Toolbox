@@ -1,0 +1,17 @@
+{
+  "library": "@pimav/webxr-apriltag",
+  "commit": "2cc273654baa2f2aff0b1ad55c130a2273196da6",
+  "branch": "release/v2",
+  "command": "node scripts/vendor-core.mjs",
+  "includes": [
+    "package.json",
+    "src",
+    "vendor/apriltag",
+    "rigs",
+    "print",
+    "examples/target.html",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md"
+  ],
+  "sitePatch": "examples/target.html links back to this toolbox, not to a library homepage"
+}

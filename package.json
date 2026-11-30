@@ -1,15 +1,16 @@
 {
   "name": "@pimav/webxr-spatial-toolbox",
-  "version": "0.1.4",
+  "version": "0.2.0",
   "description": "Quest 3 spatial toolbox: calibration HUD, hand interaction, trails, perimeter, and the animated forcefield. Tracking comes from @pimav/webxr-apriltag.",
   "type": "module",
   "private": true,
   "license": "Apache-2.0",
   "dependencies": {
-    "@pimav/webxr-apriltag": "file:../WebXR-AprilTag"
+    "@pimav/webxr-apriltag": "file:./apriltag"
   },
   "scripts": {
     "test": "node --test --experimental-test-isolation=none tests/*.test.mjs",
+    "vendor:core": "node scripts/vendor-core.mjs",
     "serve:lab": "node scripts/serve-lab.mjs --host 0.0.0.0 --port 8765",
     "serve:new": "node scripts/serve-lab.mjs --without-ref"
   },
