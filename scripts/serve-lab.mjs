@@ -29,7 +29,7 @@ function mountList(withoutRef){
     {prefix:'/apriltag',root:path.join(parent,'WebXR-AprilTag')},
     {prefix:'/toolbox',root:toolboxRoot},
   ];
-  if(!withoutRef)mounts.unshift({prefix:'/ref',root:path.join(parent,'Quest3-WebXR-AprilTag')});
+  if(!withoutRef && fs.existsSync(path.join(parent,'Quest3-WebXR-AprilTag/examples/quest.html')))mounts.unshift({prefix:'/ref',root:path.join(parent,'Quest3-WebXR-AprilTag')});
   return mounts;
 }
 

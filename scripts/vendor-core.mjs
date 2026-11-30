@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Copy the browser runtime of one WebXR-AprilTag commit into ./apriltag.
-// Refuses any other commit. Re-running replaces the directory.
+// Archives the pinned commit independently of the current checkout. Re-running replaces the directory.
 import {execFileSync, spawnSync} from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -8,7 +8,7 @@ import {fileURLToPath} from 'node:url';
 
 const EXPECTED='2cc273654baa2f2aff0b1ad55c130a2273196da6';
 const toolboxRoot=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
-const coreRoot=path.resolve(toolboxRoot,process.argv[2]||'../WebXR-AprilTag-v2-rc');
+const coreRoot=path.resolve(toolboxRoot,process.argv[2]||'../WebXR-AprilTag');
 const dest=path.join(toolboxRoot,'apriltag');
 const paths=[
   'package.json',
@@ -25,21 +25,7 @@ function git(args){
   return execFileSync('git',['-C',coreRoot,...args],{encoding:'utf8'}).trim();
 }
 
-const head=git(['rev-parse','HEAD']);
-if(head!==EXPECTED){
-  console.error(`refusing to vendor ${head}; expected ${EXPECTED}`);
-  process.exit(1);
-}
-const dirty=git(['status','--porcelain']);
-if(dirty){
-  console.error('refusing to vendor a dirty core worktree');
-  process.exit(1);
-}
-const branch=git(['branch','--show-current']);
-if(branch!=='release/v2'){
-  console.error(`refusing to vendor branch ${branch}; expected release/v2`);
-  process.exit(1);
-}
+git(['cat-file','-e',EXPECTED+'^{commit}']);
 
 fs.rmSync(dest,{recursive:true,force:true});
 fs.mkdirSync(dest,{recursive:true});
