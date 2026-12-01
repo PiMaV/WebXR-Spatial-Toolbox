@@ -8,7 +8,10 @@ export const FOCUS_SCHEDULER_DEFAULTS = Object.freeze({
   coneExitDeg: 32,
   coneMaxDistM: 1.85,
   coneFarMaxDistM: 2.50,
-  maxForegroundTags: 3,
+  maxForegroundTags: null,
+  maxTotalAreaFrac: 0.58,
+  clusterMergeGapPx: 48,
+  clusterOverheadRatio: 1.35,
   lostInConeHoldMs: 1800,
   unstableLostHoldMs: 700,
   stablePromoteMs: 450,
@@ -97,6 +100,7 @@ export function createFocusScheduler(options = {}) {
       speedFirst: false,
       isBackgroundSweep: false,
       sweepDecimate: 2,
+      minTagEdgePx: null,
       skipReason,
     };
   }
@@ -127,7 +131,7 @@ export function createFocusScheduler(options = {}) {
 
     const maxFg = Number.isInteger(maxForegroundTags) && maxForegroundTags >= 1
       ? maxForegroundTags
-      : cfg.maxForegroundTags;
+      : (Number.isInteger(cfg.maxForegroundTags) && cfg.maxForegroundTags >= 1 ? cfg.maxForegroundTags : null);
 
     const lFromViewer = product(inverse(worldFromAnchor), worldFromViewer);
     const viewerGLFromL = inverse(lFromViewer);
@@ -254,7 +258,7 @@ export function createFocusScheduler(options = {}) {
     if (ranked.length === 0) {
       return wideResult('no-candidates', nowMs);
     }
-    if (activeForegroundCount > maxFg) {
+    if (maxFg != null && activeForegroundCount > maxFg) {
       return wideResult('crowd-wide', nowMs);
     }
 
@@ -265,7 +269,7 @@ export function createFocusScheduler(options = {}) {
       return (b.c.apparentEdgePx || 0) - (a.c.apparentEdgePx || 0);
     });
 
-    const chosen = ranked.slice(0, maxFg);
+    const chosen = maxFg != null ? ranked.slice(0, maxFg) : ranked;
     const mode = chosen.length === 1 ? 'single-focus' : 'multi-focus';
     lastMode = mode;
     primaryTagId = chosen[0].tagId;
@@ -281,6 +285,13 @@ export function createFocusScheduler(options = {}) {
     const speedFirst = !allLocked;
     const sweepDecimate = allLocked ? 2 : 3;
 
+    let minEdge = Infinity;
+    for (const x of chosen) {
+      const ep = x.c.apparentEdgePx;
+      if (Number.isFinite(ep) && ep > 0 && ep < minEdge) minEdge = ep;
+    }
+    const minTagEdgePx = Number.isFinite(minEdge) ? minEdge : null;
+
     if (lastSweepAtMs === 0) lastSweepAtMs = nowMs;
 
     if (partialMissStreak >= cfg.partialMissRecoveryLimit) {
@@ -293,6 +304,7 @@ export function createFocusScheduler(options = {}) {
         speedFirst,
         isBackgroundSweep: true,
         sweepDecimate: 3,
+        minTagEdgePx,
         skipReason: 'partial-miss-recovery',
       };
     }
@@ -312,6 +324,7 @@ export function createFocusScheduler(options = {}) {
         speedFirst,
         isBackgroundSweep: true,
         sweepDecimate,
+        minTagEdgePx,
         skipReason: 'bg-sweep',
       };
     }
@@ -328,6 +341,7 @@ export function createFocusScheduler(options = {}) {
       };
     });
 
+    const maxArea = Math.round(cfg.maxTotalAreaFrac * width * height);
     const rois = projectPriorRois({
       pointsL,
       worldFromAnchor,
@@ -336,11 +350,20 @@ export function createFocusScheduler(options = {}) {
       K,
       width,
       height,
-      maxRois: chosen.length,
+      maxRois: Math.max(chosen.length, 16),
+      mergeGapPx: cfg.clusterMergeGapPx,
+      maxMergedArea: maxArea,
+      maxOverheadRatio: cfg.clusterOverheadRatio,
     });
 
     if (!rois.length) {
       return wideResult('out-of-frustum', nowMs);
+    }
+
+    let totalRoiArea = 0;
+    for (const b of rois) totalRoiArea += (b[2] - b[0]) * (b[3] - b[1]);
+    if (totalRoiArea > maxArea) {
+      return wideResult('crowd-wide', nowMs);
     }
 
     return {
@@ -352,6 +375,7 @@ export function createFocusScheduler(options = {}) {
       speedFirst,
       isBackgroundSweep: false,
       sweepDecimate,
+      minTagEdgePx,
       skipReason: null,
     };
   }

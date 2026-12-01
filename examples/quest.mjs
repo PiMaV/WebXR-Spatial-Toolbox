@@ -2,15 +2,18 @@ import * as THREE from '../vendor/three/three.module.js';
 import {
   createReferenceCamera,createCalibrationAssistant,createLAnchorController,deviceIdentity,
   createObservationBuffer,requiredTagEdgeMm,product,inverse,cvToGL,meanRigid,rigidVector,
-  xrExitPressed,nextExitHold,evaluateCarriedJumpGuard,
+  evaluateCarriedJumpGuard,
   createTagMotionPredictor,createScanPolicy,
   associateAnchorCapture,auditAnchorObservation,createAnchorAudit,
   matToQuat,quatNormalize,quatSlerp,composeRigid,
   createTagInLTracker,
 } from '@pimav/webxr-apriltag';
 import {
-  tagSurfaceMetrics,isPinchHandEligible,classifyCursorProximity,INDEX_TIP_HOVER_OFFSET_M,projectIndexSelectorPos,TAG_ACTION_PILL_DEFAULTS,createTagRestState,resetTagRestState,updateTagRestState,computeTagActionPillLayout,evaluateTagActionPills,
+  tagSurfaceMetrics,isPinchHandEligible,classifyCursorProximity,INDEX_TIP_HOVER_OFFSET_M,projectIndexSelectorPos,isFingerExtended,createTagRestState,resetTagRestState,updateTagRestState,
 } from '../src/tag-tap.mjs';
+import {
+  TAG_RING_MENU_DEFAULTS,resolveMenuQuadrantSide,computeTagMenuTrigger,computeTagTriggerGlow,isHandPointingForMenu,createTagRingMenuState,openTagRingMenu,closeTagRingMenu,enterTagRingSubmenu,stepBackTagRingMenu,resolveTagRingLevel,buildTagRingItems,selectFocusedTag,computeTagRingLayout,hitTestTagRing,stepTagRingDwell,shouldHoldTagDuringOcclusion,
+} from '../src/tag-ring-menu.mjs';
 import {computeHoverCardLayout,computePinPillPositions,HOVER_CALLOUT_DEFAULTS} from '../src/tag-callout.mjs';
 import {buildHandSample,createHandHistory,createTagHandCoupler,createCoupledTrailBuffer} from '../src/hand-coupling.mjs';
 import {classifyFistPose,createFistToggleController} from '../src/hand-gesture.mjs';
@@ -22,11 +25,23 @@ import {
   MOTION_WAKE_DEFAULTS,createMotionWakeBuffer,
   TRAIL_VERTEX_ROLE,TRAIL_MEASURE_STYLE_DEFAULTS,buildTrailMeasureFocus,evaluateEntryTrailMeasureStyle,analyzeTrailSegmentPasses,measureTrailSpan,measureTrailArcLength,pickPreferredMeasureCandidate,
 } from '../src/path-smoother.mjs';
-import {APP_VERSION_LABEL} from '../src/version.mjs';
+import {APP_VERSION_LABEL,APP_BUILD} from '../src/version.mjs';
+import {createRawRecorder,createDisplayAverager,REC_MAX_POINTS,REC_DISPLAY_SPACING_MM,REC_SOURCE} from '../src/path-recorder.mjs';
+import {deriveTrail,createOneEuro,SMOOTH_MODES} from '../src/path-derive.mjs';
 import {
-  createInstancedPool,createAxesBatch,createPathTubeMesh,createBadgeAtlas,createBillboardAtlasMesh,createOrientedAtlasMesh,
+  TRAIL_ORIENTATION_DEFAULTS,originRailOffsetM,originBasisFromMatrix,originBasisFromQuat,
+  smoothUnitDirs,computeOriginRailPositions,computeSideCrossovers,evaluateOriginRailStyle,
+} from '../src/trail-orientation.mjs';
+import {
+  markAttributeRange,createInstancedPool,createAxesBatch,createPathTubeMesh,createBadgeAtlas,createBillboardAtlasMesh,createOrientedAtlasMesh,
 } from '../src/three.mjs';
 import {createPerimeterFence,isPerimeterTag,perimeterRole,FENCE_HEIGHT_M} from '../src/perimeter-fence.mjs';
+import {
+  TRAIL_ZOOM_DEFAULTS,computeMeasureHoverRadii,createIdentityZoomTransform,createFittedZoomTransform,cloneZoomTransform,flattenZoomTransformToXY1To1,
+  dampZoomTransform,computeZoomHandlePositions,
+  mapLToZoom,mapZoomToL,mapPoseLToZoom,lerpZoomTransform,
+  extractTrailSubsegment,resampleZoomWaypoints,createMeasurePinchZoomController,
+} from '../src/trail-zoom.mjs';
 
 const $=id=>document.getElementById(id),status=text=>{const el=$('status');if(el)el.textContent=`${APP_VERSION_LABEL} · ${text}`;};
 if($('appVersion'))$('appVersion').textContent=APP_VERSION_LABEL;
@@ -44,6 +59,10 @@ if(urlParams.has('dev')&&devModeEl)devModeEl.checked=urlParams.get('dev')==='1';
 let devModeEnabled=urlParams.has('dev')?urlParams.get('dev')==='1':Boolean(devModeEl?.checked);
 let devHandCouplingEnabled=urlParams.get('handCouple')!=='0';
 let devDisplayPredEnabled=urlParams.get('dispPred')!=='0';
+// Recording (DEV dock): maxHz 0 (default) stores every optical observation; the drawn trail is a thinned, averaged view.
+let REC_MAX_HZ=0,REC_SPACING_MM=REC_DISPLAY_SPACING_MM,REC_WAYPOINT_MM=50; // set by the DEV dock sliders
+let REC_SMOOTH_MODE='golay',REC_SMOOTH_WINDOW=5,REC_EURO_MIN=8,REC_EURO_BETA=12; // trail smoothing (DEV dock, MEASURE)
+const REC_COUPLED_FEED_M=0.004;
 const reqQuality=urlParams.get('quality');
 if(reqQuality&&ADAPTIVE_QUALITY_MODES.includes(reqQuality)&&qualityModeEl)qualityModeEl.value=reqQuality;
 if(urlParams.has('range')&&longRangeEl)longRangeEl.checked=urlParams.get('range')==='far'||urlParams.get('range')==='1';
@@ -165,6 +184,40 @@ if(devModeEl){
   devModeEl.onchange=()=>{
     devModeEnabled=Boolean(devModeEl.checked);
   };
+}
+let trailLineAlpha=1;
+// Fades or hides the drawn trail lines (DEV dock LINE) so raw points underneath stay visible.
+function setTrailLineAlpha(a){
+  trailLineAlpha=Math.max(0,Math.min(1,a));
+  trailLineMat.opacity=trailLineAlpha;
+  trailLineDimMat.opacity=trailLineAlpha;
+  originRailNearMat.opacity=trailLineAlpha;
+  originRailFocusMat.opacity=trailLineAlpha;
+  trailLineMat.depthWrite=trailLineAlpha>=0.99; // semi-transparent lines must not hide the dots behind them
+  const vis=trailLineAlpha>0.01;
+  for(const m of movableTools.values()){
+    if(m.trailTube)m.trailTube.mesh.visible=vis;
+    if(m.originRailTube)m.originRailTube.mesh.visible=vis&&(!m.originRailHiddenByFocus);
+  }
+}
+function liveAverageWindow(){return REC_SMOOTH_MODE==='avg'?REC_SMOOTH_WINDOW:1;} // golay is non-causal: drawn raw while recording, derived on stop
+function applyRecordingSettings(){
+  for(const m of movableTools.values()){
+    m.rawRec?.setMaxHz(REC_MAX_HZ);
+    m.dispAvg?.setSpacing(REC_SPACING_MM/1000);
+    m.dispAvg?.setWindow(liveAverageWindow());
+    m.euro=null;
+  }
+}
+// Re-derives every recorded trail and its pick points from the raw recording once the sliders settle (staggered 1 tag/frame).
+let rederiveTimer=null;
+function scheduleRederive(){
+  applyRecordingSettings();
+  clearTimeout(rederiveTimer);
+  rederiveTimer=setTimeout(()=>{
+    rederiveTimer=null;
+    for(const m of movableTools.values())enqueueTrailRederive(m,{allowWhileRecording:true});
+  },300);
 }
 const perfTracker=createPerfTracker();
 
@@ -323,13 +376,45 @@ hudRig.add(reticle);
 const orbitGuideGroup=new THREE.Group();
 orbitGuideGroup.visible=false;
 hudRig.add(orbitGuideGroup);
-const orbitCueCanvas=document.createElement('canvas');orbitCueCanvas.width=440;orbitCueCanvas.height=124;
+const orbitCueCanvas=document.createElement('canvas');orbitCueCanvas.width=440;orbitCueCanvas.height=152;
 const orbitCueTex=makeUiTexture(orbitCueCanvas);
 const orbitCueSprite=new THREE.Sprite(new THREE.SpriteMaterial({map:orbitCueTex,transparent:true,depthTest:false,depthWrite:false}));
-orbitCueSprite.scale.set(0.30,0.084,1);
+orbitCueSprite.scale.set(0.36,0.1244,1);
 orbitCueSprite.position.set(0,-0.115,-1.0);
 orbitCueSprite.renderOrder=998;
 orbitGuideGroup.add(orbitCueSprite);
+// Animated lean arrow: chevrons sliding toward the direction the head must move (head-locked, beside the cue panel).
+const leanCanvas=document.createElement('canvas');leanCanvas.width=180;leanCanvas.height=230;
+const leanTex=makeUiTexture(leanCanvas);
+const leanSprite=new THREE.Sprite(new THREE.SpriteMaterial({map:leanTex,transparent:true,depthTest:false,depthWrite:false}));
+leanSprite.scale.set(0.15,0.1917,1);leanSprite.renderOrder=998;leanSprite.visible=false;
+orbitGuideGroup.add(leanSprite);
+let _leanKey='';
+function drawLeanArrow(dx,dy,now,hot){
+  const phase=Math.floor((now%900)/900*12);
+  const key=`${dx},${dy},${phase},${hot?1:0}`;
+  if(key===_leanKey)return;
+  _leanKey=key;
+  const ctx=leanCanvas.getContext('2d');
+  ctx.clearRect(0,0,180,230);
+  ctx.fillStyle='rgba(8,14,24,0.6)';ctx.beginPath();ctx.arc(90,86,78,0,Math.PI*2);ctx.fill();
+  ctx.save();ctx.translate(90,86);ctx.rotate(Math.atan2(-dy,dx));
+  const t=phase/12;
+  for(let k=0;k<3;k++){
+    const f=((k+t)%3)/3;           // 0..1 slide along the arrow
+    const x=-44+f*88;
+    ctx.globalAlpha=Math.sin(f*Math.PI);
+    ctx.strokeStyle=hot?'#4ade80':'#fde047';ctx.lineWidth=14;ctx.lineCap='round';ctx.lineJoin='round';
+    ctx.beginPath();ctx.moveTo(x-16,-26);ctx.lineTo(x+10,0);ctx.lineTo(x-16,26);ctx.stroke();
+  }
+  ctx.restore();ctx.globalAlpha=1;
+  ctx.fillStyle='rgba(8,14,24,0.85)';ctx.beginPath();ctx.roundRect(6,176,168,50,14);ctx.fill();
+  ctx.strokeStyle='#38bdf8';ctx.lineWidth=2.5;ctx.stroke();
+  ctx.textAlign='center';ctx.fillStyle='#e0f2fe';ctx.font='bold 21px system-ui,sans-serif';
+  ctx.fillText('EYES ON THE L',90,198,156);
+  ctx.fillStyle='#fde68a';ctx.font='600 16px system-ui,sans-serif';ctx.fillText('move head slowly',90,219,156);ctx.textAlign='left';
+  leanTex.needsUpdate=true;
+}
 
 const HALO_RING_R=0.137;
 const HALO_CW_ORDER=[2,1,0,7,6,5,4,3];
@@ -370,6 +455,32 @@ scene.add(handGestureRing);
 const handLabelsGroup=new THREE.Group();
 handLabelsGroup.visible=false;
 scene.add(handLabelsGroup);
+// Snake animation: a bright comet runs around the border of an active pill (SCAN / REC ALL) so "this is running" reads at a glance.
+const SNAKE_STEPS=24,SNAKE_PERIOD_MS=1400;
+function snakePhase(nowMs=performance.now()){return Math.floor((nowMs%SNAKE_PERIOD_MS)/SNAKE_PERIOD_MS*SNAKE_STEPS);}
+function drawSnakeBorder(ctx,x,y,w,h,r,color,phase){
+  const sw=w-2*r,sh=h-2*r,arc=Math.PI*r/2,total=2*sw+2*sh+4*arc;
+  const at=sd=>{
+    sd=((sd%total)+total)%total;
+    if(sd<sw)return [x+r+sd,y];sd-=sw;
+    if(sd<arc){const a=-Math.PI/2+sd/r;return [x+w-r+r*Math.cos(a),y+r+r*Math.sin(a)];}sd-=arc;
+    if(sd<sh)return [x+w,y+r+sd];sd-=sh;
+    if(sd<arc){const a=sd/r;return [x+w-r+r*Math.cos(a),y+h-r+r*Math.sin(a)];}sd-=arc;
+    if(sd<sw)return [x+w-r-sd,y+h];sd-=sw;
+    if(sd<arc){const a=Math.PI/2+sd/r;return [x+r+r*Math.cos(a),y+h-r+r*Math.sin(a)];}sd-=arc;
+    if(sd<sh)return [x,y+h-r-sd];sd-=sh;
+    const a=Math.PI+sd/r;return [x+r+r*Math.cos(a),y+r+r*Math.sin(a)];
+  };
+  const head=phase/SNAKE_STEPS*total,len=total*0.28,N=22;
+  ctx.save();ctx.lineCap='round';ctx.strokeStyle=color;
+  for(let i=0;i<N;i++){
+    const t0=i/N,t1=(i+1)/N;
+    const p0=at(head-len*(1-t0)),p1=at(head-len*(1-t1));
+    ctx.globalAlpha=0.15+0.85*t1;ctx.lineWidth=4+5*t1;
+    ctx.beginPath();ctx.moveTo(p0[0],p0[1]);ctx.lineTo(p1[0],p1[1]);ctx.stroke();
+  }
+  ctx.restore();
+}
 function makeFingerPill(parent=handLabelsGroup){
   const canvas=document.createElement('canvas');canvas.width=210;canvas.height=64;
   const tex=makeUiTexture(canvas);
@@ -395,6 +506,58 @@ const fingerBadgeIdx=makeFingerPill();
 const fingerBadgeMid=makeFingerPill();
 const fingerBadgeRing=makeFingerPill();
 const fingerBadgePinky=makeFingerPill();
+const fingerBadgeThumb=makeFingerPill();
+const wristModeLeft=makeFingerPill();
+// Crossed-out wrist dot shown in SCAN mode (wrist menus are locked while scanning).
+function makeWristLock(){
+  const canvas=document.createElement('canvas');canvas.width=64;canvas.height=64;
+  const c=canvas.getContext('2d');
+  c.fillStyle='rgba(8,14,24,0.75)';c.beginPath();c.arc(32,32,26,0,Math.PI*2);c.fill();
+  c.strokeStyle='#f87171';c.lineWidth=6;c.beginPath();c.arc(32,32,22,0,Math.PI*2);c.stroke();
+  c.beginPath();c.moveTo(16,48);c.lineTo(48,16);c.stroke();
+  const tex=makeUiTexture(canvas);
+  const sprite=new THREE.Sprite(new THREE.SpriteMaterial({map:tex,transparent:true,opacity:0.85,depthTest:false,depthWrite:false}));
+  sprite.scale.set(0.024,0.024,1);sprite.renderOrder=997;sprite.visible=false;
+  handLabelsGroup.add(sprite);
+  return sprite;
+}
+const wristLockLeft=makeWristLock(),wristLockRight=makeWristLock();
+const wristModeRight=makeFingerPill();
+function drawFistPill(pill,text,accent,prog,done,snake=false){
+  const sp=snake?snakePhase():-1;
+  const key=`${text}:${accent}:${Math.round(prog*24)}:${done?1:0}:${sp}`;
+  if(key===pill.lastKey)return;
+  pill.lastKey=key;
+  const ctx=pill.canvas.getContext('2d');
+  ctx.clearRect(0,0,210,64);
+  ctx.fillStyle='rgba(8,14,24,0.88)';
+  ctx.beginPath();ctx.roundRect(4,4,202,56,28);ctx.fill();
+  if(prog>0.01){
+    ctx.save();ctx.beginPath();ctx.roundRect(4,4,202,56,28);ctx.clip();
+    ctx.fillStyle=accent;ctx.globalAlpha=done?0.85:0.55;ctx.fillRect(4,4,202*Math.min(1,prog),56);
+    ctx.restore();
+  }
+  ctx.strokeStyle=done?'#ffffff':accent;ctx.lineWidth=done?5:3.5;
+  ctx.beginPath();ctx.roundRect(4,4,202,56,28);ctx.stroke();
+  if(snake)drawSnakeBorder(ctx,4,4,202,56,28,accent,sp);
+  ctx.fillStyle='#ffffff';ctx.font=text.length>11?'bold 19px system-ui,sans-serif':'bold 22px system-ui,sans-serif';ctx.textAlign='center';
+  ctx.fillText(text,105,40,188);ctx.textAlign='left';
+  pill.tex.needsUpdate=true;
+}
+function showWristMode(pill,pos,text,accent,prog=0,done=false,pulse=false){
+  pill.sprite.visible=true;
+  pill.sprite.position.set(pos[0],pos[1],pos[2]);
+  pill.sprite.scale.set(0.066,0.0205,1);
+  pill.pending=[text,accent,prog,done,pulse];
+}
+function flushWristModes(){
+  for(const p of [wristModeLeft,wristModeRight]){
+    if(!p.sprite.visible)continue;
+    if(p.pending)drawFistPill(p,...p.pending);
+    // Dim while the tap debounce lock is active (finger still on / just left the pill).
+    p.sprite.material.opacity=pillPokeLock.has(p===wristModeLeft?'l-fist':'r-fist')?0.35:1;
+  }
+}
 const fingerBadgeRightMid=makeFingerPill();
 const fingerBadgeRightRing=makeFingerPill();
 const fingerBadgeRightPinky=makeFingerPill();
@@ -448,6 +611,7 @@ function drawFistProgressBadge(progress,targetOrOpts,done=false){
       label:targetOrOpts?'SCAN':'MEASURE',
       accent:targetOrOpts?'#ef4444':'#4ade80',
       symbol:targetOrOpts?'●':'■',
+      sub:targetOrOpts?'L-FIST · SCAN MODE':'L-FIST · MEASURE MODE',
       done,
     };
   const isDone=Boolean(opts.done??done);
@@ -455,7 +619,8 @@ function drawFistProgressBadge(progress,targetOrOpts,done=false){
   const accent=opts.accent||'#ef4444';
   const symbol=opts.symbol||'●';
   const bucket=isDone?'done':Math.round(Math.max(0,Math.min(1,progress))*36);
-  const key=`${bucket}:${label}:${accent}:${symbol}:${isDone?1:0}`;
+  const sub=opts.sub||'';
+  const key=`${bucket}:${label}:${accent}:${symbol}:${sub}:${isDone?1:0}`;
   if(key===_fistProgressKey)return;
   _fistProgressKey=key;
   const ctx=fistProgressCanvas.getContext('2d');
@@ -472,7 +637,8 @@ function drawFistProgressBadge(progress,targetOrOpts,done=false){
   ctx.fillText(isDone?'✓':symbol,56,65);
   ctx.fillStyle=isDone?'#ffffff':accent;
   ctx.font=label.length>6?'bold 24px system-ui,sans-serif':'bold 28px system-ui,sans-serif';
-  ctx.fillText(label,160,66,126);
+  ctx.fillText(label,160,sub?56:66,126);
+  if(sub){ctx.font='bold 14px system-ui,sans-serif';ctx.fillStyle=isDone?'#e2e8f0':'#cbd5e1';ctx.fillText(sub,160,92,126);}
   ctx.textAlign='left';ctx.textBaseline='alphabetic';
   fistProgressTex.needsUpdate=true;
 }
@@ -698,8 +864,8 @@ function handleCalibrationStatus(s){
   }
 }
 let axHoldSince=null,axLongFired=false;
-const leftFistToggle=createFistToggleController({holdMs:850,deadzoneMs:220,cooldownMs:1400,maxSpeedMps:0.14});
-const rightFistToggle=createFistToggleController({holdMs:800,deadzoneMs:220,cooldownMs:1400,maxSpeedMps:0.14});
+const leftFistToggle=createFistToggleController({holdMs:420,deadzoneMs:220,cooldownMs:1400,maxSpeedMps:0.14});
+const rightFistToggle=createFistToggleController({holdMs:420,deadzoneMs:220,cooldownMs:1400,maxSpeedMps:0.14});
 let leftFistFlashUntil=0,leftFistFlashPos=null,leftFistFlashToScan=false;
 let rightFistFlashUntil=0,rightFistFlashPos=null,rightFistFlashToRecAll=false;
 let leftMidPinchSince=null,leftRingPinchSince=null,leftPinkyPinchSince=null,leftHandCooldownUntil=0;
@@ -712,6 +878,12 @@ function cycleAdaptiveQualityMode(){
   if(qualityModeEl)qualityModeEl.value=next;
   playModeTick('pin');
   showHudToast(`QUALITY: ${next.toUpperCase()}`,next==='crisp'?'#38bdf8':(next==='fluid'?'#f59e0b':'#4ade80'),1500);
+}
+function toggleHudPanels(){
+  hudPanelsVisible=!hudPanelsVisible;
+  if(hudPanelsVisible)resetHudCache();else hudDragState=null;
+  playModeTick('pin');
+  showHudToast(hudPanelsVisible?'HUD SHOWN':'HUD HIDDEN','#c084fc',1400);
 }
 function cycleHandGlow(){
   handGlowLevel=(handGlowLevel+1)%HAND_GLOW_LEVELS.length;
@@ -750,6 +922,8 @@ function resetAnchorStability(){
   anchorBaseline=null;hasPrevAnchorWorld=false;anchorWinHead=0;anchorWinCount=0;
   liveJitterMm=null;liveDriftMm=null;liveDriftDeg=null;
 }
+let lastRawRecordings={};
+let lastRates={cameraHz:null,detectHz:null,submitHz:null};
 let lastSampleStats=null,lastObs=null,lastObsAtMs=0,lastAuditRow=null,lastAuditAt=0,lastMovedTargetAt=0,lastMotionState=null,rvfcWindowStart=null,rvfcWindowCount=0,rvfcHz=0;
 let calViewerPoses=[],lastCalCount=0,lastCalPhase='idle';
 let placedExtras=new Map(),extraPending=new Map(),movableTools=new Map(),lastDiagnostics=null,diagnostics=null;
@@ -946,9 +1120,10 @@ function placeLeaveConfirm(pose,world){
 
 function drawLeaveConfirm(pokeProg=0){
   if(!leaveConfirmState)return;
-  const {host}=leaveConfirmState;
+  const {host,mode}=leaveConfirmState;
+  const isExit=mode==='exit';
   const prog=Math.max(0,Math.min(1,pokeProg));
-  const key=`${host}|${leaveConfirmHover||''}|${leaveConfirmPokeZone||''}|${Math.round(prog*20)}`;
+  const key=`${host}|${isExit?1:0}|${leaveConfirmHover||''}|${leaveConfirmPokeZone||''}|${Math.round(prog*20)}`;
   if(key===lastLeaveConfirmKey)return;
   lastLeaveConfirmKey=key;
   const ctx=leaveConfirmCanvas.getContext('2d');
@@ -958,11 +1133,11 @@ function drawLeaveConfirm(pokeProg=0){
   ctx.strokeStyle='#f59e0b';ctx.lineWidth=4.5;ctx.stroke();
 
   ctx.fillStyle='#fbbf24';ctx.font='bold 34px system-ui,sans-serif';ctx.textAlign='center';
-  ctx.fillText('⚠ LEAVE THIS DEMO?',420,60,780);
+  ctx.fillText(isExit?'⚠ EXIT DEMO?':'⚠ LEAVE THIS DEMO?',420,60,780);
   ctx.fillStyle='#f8fafc';ctx.font='600 23px system-ui,sans-serif';
-  ctx.fillText(`Visit ${host} -> you will leave this XR demo`,420,108,780);
+  ctx.fillText(isExit?'Do you want to leave the whole VR session?':`Visit ${host} -> you will leave this XR demo`,420,108,780);
   ctx.fillStyle='#94a3b8';ctx.font='500 20px system-ui,sans-serif';
-  ctx.fillText('The XR session will end and you will not return automatically.',420,144,780);
+  ctx.fillText(isExit?'Hold your finger on EXIT to confirm. Nothing is lost on STAY.':'The XR session will end and you will not return automatically.',420,144,780);
 
   // Confirm button (left)
   const cHot=leaveConfirmHover==='confirm';
@@ -981,9 +1156,9 @@ function drawLeaveConfirm(pokeProg=0){
   ctx.beginPath();ctx.roundRect(38,192,416,132,18);
   ctx.strokeStyle=cHot?'#fef08a':'#f59e0b';ctx.lineWidth=cHot?4.5:3;ctx.stroke();
   ctx.fillStyle=(cHot&&cProg===0)?'#0f172a':'#fef3c7';ctx.font='bold 25px system-ui,sans-serif';
-  ctx.fillText('↗ LEAVE & OPEN',246,246,384);
+  ctx.fillText(isExit?'⏻ EXIT NOW':'↗ LEAVE & OPEN',246,246,384);
   ctx.fillStyle=(cHot&&cProg===0)?'#1e293b':'#fde68a';ctx.font='600 20px ui-monospace,monospace';
-  ctx.fillText(host,246,284,384);
+  ctx.fillText(isExit?'ends VR session':host,246,284,384);
 
   // Cancel / Stay button (right)
   const sHot=leaveConfirmHover==='cancel';
@@ -1022,6 +1197,12 @@ function openLeaveConfirm(host,url,accentCss='#38bdf8'){
   drawLeaveConfirm(0);
   playModeTick('scan');
 }
+function openExitConfirm(){
+  openLeaveConfirm('exit','',"#f87171");
+  if(leaveConfirmState)leaveConfirmState.mode='exit';
+  lastLeaveConfirmKey='';
+  drawLeaveConfirm(0);
+}
 function closeLeaveConfirm(){
   leaveConfirmState=null;
   leaveConfirmHover=null;
@@ -1047,8 +1228,9 @@ function executeLeaveConfirm(action,now){
     return;
   }
   if(action==='confirm'){
-    const {host,url,accentCss}=leaveConfirmState;
+    const {host,url,accentCss,mode}=leaveConfirmState;
     closeLeaveConfirm();
+    if(mode==='exit'){end();return;}
     showcaseOpen=false;showcaseGroup.visible=false;showcaseHoverZone=null;showcasePokeZone=null;showcasePokeSince=0;
     showcaseNavState={
       url,
@@ -1464,6 +1646,46 @@ wakeLineMat.onBeforeCompile=shader=>{
       '#include <color_fragment>\ndiffuseColor.a *= clamp(vFade, 0.0, 1.0);',
     );
 };
+// Red origin-corner companion rail materials:
+// - Near/idle: fine line that fades in smoothly below railFarM, while side-crossover
+//   swells (vFade -> 1.0) bypass the distance fade so crossovers stay readable from afar.
+// - Focus/isolated: thicker, crisp red rail visible along the focused trail without near-fade.
+function applyOriginRailShader(mat,cacheKey,{distanceFade=false}={}){
+  mat.customProgramCacheKey=()=>cacheKey;
+  mat.onBeforeCompile=shader=>{
+    const vDecl=distanceFade
+      ?'attribute float aFade;\nvarying float vFade;\nvarying float vViewDist;'
+      :'attribute float aFade;\nvarying float vFade;';
+    const vAssign=distanceFade
+      ?'vFade = aFade;\nvec4 _orMv = modelViewMatrix * vec4(transformed, 1.0);\nvViewDist = length(_orMv.xyz);'
+      :'vFade = aFade;';
+    const fDecl=distanceFade
+      ?'varying float vFade;\nvarying float vViewDist;'
+      :'varying float vFade;';
+    const fAlpha=distanceFade
+      ?`float _orDistFade = 1.0 - smoothstep(${TRAIL_ORIENTATION_DEFAULTS.railNearM.toFixed(3)}, ${TRAIL_ORIENTATION_DEFAULTS.railFarM.toFixed(3)}, vViewDist);\nfloat _orBoost = smoothstep(0.58, 0.92, vFade);\nfloat _orVis = mix(_orDistFade, 1.0, _orBoost);\ndiffuseColor.a *= clamp(vFade, 0.0, 1.0) * _orVis;\nif (diffuseColor.a < 0.01) discard;`
+      :'diffuseColor.a *= clamp(vFade, 0.0, 1.0);\nif (diffuseColor.a < 0.01) discard;';
+    shader.vertexShader=shader.vertexShader
+      .replace('#include <common>',`#include <common>\n${vDecl}`)
+      .replace('#include <begin_vertex>',`#include <begin_vertex>\n${vAssign}`);
+    shader.fragmentShader=shader.fragmentShader
+      .replace('#include <common>',`#include <common>\n${fDecl}`)
+      .replace('#include <color_fragment>',`#include <color_fragment>\n${fAlpha}`);
+  };
+  return mat;
+}
+const originRailNearMat=applyOriginRailShader(new THREE.MeshBasicMaterial({
+  color:TRAIL_ORIENTATION_DEFAULTS.railColorHex,
+  transparent:true,
+  opacity:1.0,
+  depthWrite:false,
+}),'origin-rail-near-v2',{distanceFade:true});
+const originRailFocusMat=applyOriginRailShader(new THREE.MeshBasicMaterial({
+  color:TRAIL_ORIENTATION_DEFAULTS.railColorHex,
+  transparent:true,
+  opacity:1.0,
+  depthWrite:false,
+}),'origin-rail-focus-v1',{distanceFade:false});
 const _tmpMat4=new THREE.Matrix4();
 const _tmpScale=new THREE.Vector3(1.12,1.12,1);
 const _tmpPlaneScale=new THREE.Vector3(0.0224,0.0224,1);
@@ -1472,7 +1694,6 @@ const _nodeGeo=new THREE.SphereGeometry(0.0045,8,6);
 const _waypointDotGeo=new THREE.SphereGeometry(1,8,6);
 const _originDotGeo=new THREE.SphereGeometry(1,10,8);
 const _closeOrbGeo=new THREE.SphereGeometry(0.0085,10,8);
-const _recOrbGeo=new THREE.SphereGeometry(0.0115,10,8);
 const _upVec=new THREE.Vector3(0,1,0);
 const _vA=new THREE.Vector3(),_vB=new THREE.Vector3(),_vDir=new THREE.Vector3();
 function setTagOriginDot(dotMesh,matrix,edgeMm){
@@ -1580,12 +1801,6 @@ const zRingBatch=createInstancedPool(
   16,
   {name:'zRingBatch'},
 );
-const recOrbBatch=createInstancedPool(
-  _recOrbGeo,
-  new THREE.MeshBasicMaterial({color:0xffffff,transparent:true,opacity:0.35,depthTest:true,depthWrite:false}),
-  64,
-  {renderOrder:11,name:'recOrbBatch'},
-);
 const closeOrbBatch=createInstancedPool(
   _closeOrbGeo,
   new THREE.MeshBasicMaterial({color:0xffffff,transparent:true,opacity:0.90,depthTest:true,depthWrite:false}),
@@ -1599,7 +1814,7 @@ const tagFaceAtlas=createBadgeAtlas({width:512,height:1024,cellW:128,cellH:128})
 const tagFaceMesh=createOrientedAtlasMesh(tagFaceAtlas,32,{renderOrder:6,depthTest:true,depthWrite:false});
 root.add(
   frameBatch.mesh,alertGlowBatch.mesh,overlayFrameBatch.mesh,rodBatch.mesh,overlayRodBatch.mesh,
-  nodeBatch.mesh,trailGapBridgeBatch.mesh,trailGapCapBatch.mesh,zRingBatch.mesh,recOrbBatch.mesh,closeOrbBatch.mesh,
+  nodeBatch.mesh,trailGapBridgeBatch.mesh,trailGapCapBatch.mesh,zRingBatch.mesh,closeOrbBatch.mesh,
   axesBatch.lines,badgeMesh.mesh,tagFaceMesh.mesh,
 );
 
@@ -1637,7 +1852,17 @@ function drawStaticBadgeAtlas(slot,cacheKey,text,border='#38bdf8'){
   });
 }
 
-function drawTagMatrixFace(slot,cacheKey,idText,accentCss,{fill='rgba(6,11,20,0.88)',statusSymbol='',statusColor=null,alarmBell=false}={}){
+function drawTagMatrixFace(slot,cacheKey,idText,accentCss,{
+  fill='rgba(6,11,20,0.88)',
+  alarmBell=false,
+  showOriginDot=true,
+  topLeftIcon='',
+  topLeftColor='#fde047',
+  topRightIcon='',
+  topRightColor='#86efac',
+  bottomRightIcon='',
+  bottomRightColor='#fca5a5',
+}={}){
   if(slot<0)return;
   tagFaceAtlas.draw(slot,cacheKey,(ctx,w,h)=>{
     ctx.scale(w/128,h/128);
@@ -1646,6 +1871,18 @@ function drawTagMatrixFace(slot,cacheKey,idText,accentCss,{fill='rgba(6,11,20,0.
     ctx.strokeStyle=accentCss;
     ctx.lineWidth=alarmBell?7:4;
     ctx.strokeRect(4,4,120,120);
+
+    // Bottom-Left corner: fixed yellow Origin dot so every AprilTag's orientation is immediately readable.
+    if(showOriginDot){
+      ctx.fillStyle='#fde047';
+      ctx.beginPath();
+      ctx.arc(18,110,7,0,Math.PI*2);
+      ctx.fill();
+      ctx.strokeStyle='rgba(6,11,20,0.9)';
+      ctx.lineWidth=2;
+      ctx.stroke();
+    }
+
     if(alarmBell){
       ctx.fillStyle='#fef08a';
       ctx.beginPath();
@@ -1677,19 +1914,25 @@ function drawTagMatrixFace(slot,cacheKey,idText,accentCss,{fill='rgba(6,11,20,0.
       ctx.font='bold 44px ui-monospace,monospace';
       ctx.textAlign='center';ctx.textBaseline='middle';
       ctx.fillText(idText,64,88,108);
-    }else if(statusSymbol){
-      ctx.fillStyle=statusColor||accentCss;
-      ctx.font='bold 22px system-ui,sans-serif';
-      ctx.textAlign='center';ctx.textBaseline='middle';
-      ctx.fillText(statusSymbol,64,28);
-      ctx.fillStyle='#f8fafc';
-      ctx.font='bold 42px ui-monospace,monospace';
-      ctx.fillText(idText,64,78,108);
     }else{
-      ctx.fillStyle='#f8fafc';
-      ctx.font='bold 46px ui-monospace,monospace';
+      // Fixed corner status icons so the centered Tag ID NEVER jumps when states toggle!
       ctx.textAlign='center';ctx.textBaseline='middle';
-      ctx.fillText(idText,64,66,108);
+      ctx.font='bold 20px system-ui,sans-serif';
+      if(topLeftIcon){
+        ctx.fillStyle=topLeftColor;
+        ctx.fillText(topLeftIcon,20,22);
+      }
+      if(topRightIcon){
+        ctx.fillStyle=topRightColor;
+        ctx.fillText(topRightIcon,108,22);
+      }
+      if(bottomRightIcon){
+        ctx.fillStyle=bottomRightColor;
+        ctx.fillText(bottomRightIcon,108,110);
+      }
+      ctx.fillStyle='#f8fafc';
+      ctx.font='bold 44px ui-monospace,monospace';
+      ctx.fillText(idText,64,66,104);
     }
     ctx.textAlign='left';ctx.textBaseline='alphabetic';
   });
@@ -1782,7 +2025,7 @@ function setRodSegment(mesh,ax,ay,az,bx,by,bz,radius=0.0018){
 
 // Dynamic clockwise 20 cm translucent perimeter fence (L-angle 350-352 + movable markers 353-359).
 // Stays hidden until TL (353) is found ('offered') and the user presses TL to activate ('active').
-// Pre-allocated geometry buffers guarantee zero GC churn during live scanning and 90 FPS idle anchoring.
+// Pre-allocated geometry buffers guarantee zero GC churn during live scanning and 90 Hz render idle anchoring.
 const MAX_FENCE_SEGS=12;
 const fenceGroup=new THREE.Group();
 fenceGroup.visible=false;
@@ -2869,11 +3112,19 @@ function updateTlPerimeterOffer(frameInputs,world,anPhase,asPhase,now){
   drawTlOfferCard(bestProbe?.kind??'hand',pressProg,hoveredTlOffer);
 }
 
-// Compact floating 2-row L-angle dock ([■ MEASURE / ● SCAN], [● REC ALL], [?], [◈ FENCE], [TRAIL], [↺ CLEAR ALL]).
+// Compact floating 2-row L-angle dock ([DEV], [■ MEASURE / ● SCAN], [● REC ALL], [?], [◈ FENCE], [TRAIL], [↺ CLEAR ALL]).
 const modePillGroup=new THREE.Group();
 modePillGroup.visible=false;
 modePillGroup.position.set(0.11,-0.048,0.032);
 root.add(modePillGroup);
+const modeDevCanvas=document.createElement('canvas');modeDevCanvas.width=200;modeDevCanvas.height=96;
+const modeDevTex=makeUiTexture(modeDevCanvas);
+const modeDevSprite=new THREE.Sprite(new THREE.SpriteMaterial({map:modeDevTex,transparent:true,depthTest:true,depthWrite:false}));
+modeDevSprite.position.set(-0.145,0.002,0.012);
+modeDevSprite.scale.set(0.062,0.030,1);
+modeDevSprite.renderOrder=14;
+modePillGroup.add(modeDevSprite);
+
 const modePillCanvas=document.createElement('canvas');modePillCanvas.width=280;modePillCanvas.height=96;
 const modePillTex=makeUiTexture(modePillCanvas);
 const modePillSprite=new THREE.Sprite(new THREE.SpriteMaterial({map:modePillTex,transparent:true,depthTest:true,depthWrite:false}));
@@ -2941,7 +3192,8 @@ modeHelpSprite.visible=false;
 modeHelpSprite.renderOrder=15;
 modePillGroup.add(modeHelpSprite);
 
-let hoveredModePill=false,hoveredModeMain=false,hoveredModeRecAll=false,hoveredModeInfo=false,hoveredModeFence=false,hoveredModeClear=false,hoveredModeColor=false;
+let hoveredModePill=false,hoveredModeDev=false,hoveredModeMain=false,hoveredModeRecAll=false,hoveredModeInfo=false,hoveredModeFence=false,hoveredModeClear=false,hoveredModeColor=false;
+let modeDevPokeSince=null,modeDevPokeConsumed=false,modeDevCooldownUntil=0,lastModeDevKey='';
 let modePillPokeSince=null,modePillPokeConsumed=false,modePillCooldownUntil=0,lastModePillKey='';
 let modeRecAllPokeSince=null,modeRecAllPokeConsumed=false,modeRecAllCooldownUntil=0,lastModeRecAllKey='';
 let modeFencePokeSince=null,modeFencePokeConsumed=false,modeFenceCooldownUntil=0,lastModeFenceKey='';
@@ -2949,8 +3201,32 @@ let modeClearPokeSince=null,modeClearPokeConsumed=false,modeClearCooldownUntil=0
 let modeColorPokeSince=null,modeColorPokeConsumed=false,modeColorCooldownUntil=0,lastModeColorKey='';
 let modeHelpOpen=false,modeInfoPokeSince=null,modeInfoPokeConsumed=false,modeInfoCooldownUntil=0,lastModeInfoKey='',lastModeHelpKey='',lastTurboBarKey='';
 const userItemCount=()=>movableTools.size+placedExtras.size+pinnedPoints.size;
+function drawModeDevBtn(enabled,hot,prog=0){
+  const key=`${enabled?1:0}:${hot?1:0}:${Math.round(prog*20)}`;
+  if(key===lastModeDevKey)return;
+  lastModeDevKey=key;
+  const ctx=modeDevCanvas.getContext('2d');
+  ctx.clearRect(0,0,200,96);
+  ctx.fillStyle=enabled?(hot?'rgba(52,20,86,0.96)':'rgba(30,12,52,0.94)'):(hot?'rgba(24,32,48,0.96)':'rgba(15,23,42,0.92)');
+  ctx.beginPath();ctx.roundRect(4,4,192,88,24);ctx.fill();
+  ctx.strokeStyle=hot?'#fde047':(enabled?'#c084fc':'#64748b');
+  ctx.lineWidth=hot?5:3.5;ctx.stroke();
+  if(prog>0.02){
+    ctx.fillStyle=enabled?'rgba(148,163,184,0.30)':'rgba(192,132,252,0.34)';
+    ctx.beginPath();ctx.roundRect(6,6,Math.max(16,188*Math.min(1,prog)),84,22);ctx.fill();
+  }
+  ctx.fillStyle=hot?'#ffffff':(enabled?'#e9d5ff':'#cbd5e1');
+  ctx.font='bold 26px system-ui,sans-serif';ctx.textAlign='center';
+  ctx.fillText(enabled?'● DEV':'DEV',100,44);
+  ctx.fillStyle=enabled?'#d8b4fe':'#94a3b8';
+  ctx.font='bold 16px ui-monospace,monospace';
+  ctx.fillText(enabled?'ON · DOCK':'OFF',100,74);
+  ctx.textAlign='left';
+  modeDevTex.needsUpdate=true;
+}
 function drawModeRecAllBtn(armed,activeCount,hot,prog=0){
-  const key=`${armed?1:0}:${activeCount}:${hot?1:0}:${Math.round(prog*20)}`;
+  const sp=armed?snakePhase():-1;
+  const key=`${armed?1:0}:${activeCount}:${hot?1:0}:${Math.round(prog*20)}:${sp}`;
   if(key===lastModeRecAllKey)return;
   lastModeRecAllKey=key;
   const ctx=modeRecAllCanvas.getContext('2d');
@@ -2963,12 +3239,13 @@ function drawModeRecAllBtn(armed,activeCount,hot,prog=0){
     ctx.fillStyle=armed?'rgba(74,222,128,0.32)':'rgba(239,68,68,0.34)';
     ctx.beginPath();ctx.roundRect(6,6,Math.max(16,252*Math.min(1,prog)),84,22);ctx.fill();
   }
+  if(armed)drawSnakeBorder(ctx,4,4,256,88,24,'#ef4444',sp);
   ctx.fillStyle=hot?'#ffffff':(armed?'#fca5a5':'#7dd3fc');
   ctx.font='bold 26px system-ui,sans-serif';ctx.textAlign='center';
-  ctx.fillText(armed?'■ REC ALL':'● REC ALL',132,45);
+  ctx.fillText(armed?'● REC ALL':'REC ALL',132,45);
   ctx.fillStyle=armed?'#fecaca':'#94a3b8';
   ctx.font='bold 16px ui-monospace,monospace';
-  ctx.fillText(armed?(activeCount>0?`REC · ${activeCount} MOV`:'ARMED · IDLE'):'ALL GENERIC',132,74);
+  ctx.fillText(armed?(activeCount>0?`REC · ${activeCount} MOV`:'ARMED · IDLE'):'IDLE · POKE → START',132,74);
   ctx.textAlign='left';
   modeRecAllTex.needsUpdate=true;
 }
@@ -3022,25 +3299,28 @@ function drawModeFenceBtn(fStatus,dynCount,hot,prog=0){
   modeFenceTex.needsUpdate=true;
 }
 function drawModePillCard(scanActive,hot,prog=0){
-  const qMode=adaptiveQuality.getMode();
-  const key=`${scanActive?1:0}:${qMode}:${hot?1:0}:${Math.round(prog*20)}`;
+  const sp=scanActive?snakePhase():-1;
+  const key=`${scanActive?1:0}:${hot?1:0}:${Math.round(prog*20)}:${sp}`;
   if(key===lastModePillKey)return;
   lastModePillKey=key;
+  // Same words and colours as the left-hand FIST pill: SCAN = yellow, MEASURE = green. Shows the CURRENT state; poking switches.
+  const col=scanActive?'#facc15':'#4ade80',other=scanActive?'#4ade80':'#facc15';
   const ctx=modePillCanvas.getContext('2d');
   ctx.clearRect(0,0,280,96);
-  ctx.fillStyle=scanActive?'rgba(42,12,18,0.94)':'rgba(10,24,20,0.94)';
+  ctx.fillStyle=scanActive?'rgba(44,34,4,0.94)':'rgba(8,32,20,0.94)';
   ctx.beginPath();ctx.roundRect(4,4,272,88,24);ctx.fill();
-  ctx.strokeStyle=hot?'#fde047':(scanActive?'#4ade80':'#22d3ee');
-  ctx.lineWidth=hot?5:3.5;ctx.stroke();
   if(prog>0.02){
-    ctx.fillStyle=scanActive?'rgba(74,222,128,0.32)':'rgba(34,211,238,0.32)';
-    ctx.beginPath();ctx.roundRect(6,6,Math.max(16,268*Math.min(1,prog)),84,22);ctx.fill();
+    ctx.fillStyle=other;ctx.globalAlpha=0.35;
+    ctx.beginPath();ctx.roundRect(6,6,Math.max(16,268*Math.min(1,prog)),84,22);ctx.fill();ctx.globalAlpha=1;
   }
-  ctx.fillStyle=hot?'#ffffff':(scanActive?'#4ade80':'#22d3ee');
+  ctx.strokeStyle=hot?'#ffffff':col;ctx.lineWidth=hot?5:3.5;
+  ctx.beginPath();ctx.roundRect(4,4,272,88,24);ctx.stroke();
+  if(scanActive)drawSnakeBorder(ctx,4,4,272,88,24,col,sp);
+  ctx.fillStyle=col;
   ctx.font='bold 30px system-ui,sans-serif';ctx.textAlign='center';
-  ctx.fillText(scanActive?'■ MEASURE':'● SCAN',140,48);
-  ctx.fillStyle='#94a3b8';ctx.font='bold 16px ui-monospace,monospace';
-  ctx.fillText(`POKE · ${qMode.toUpperCase()}`,140,76);
+  ctx.fillText(scanActive?'SCAN':'MEASURE',140,46);
+  ctx.fillStyle='#cbd5e1';ctx.font='bold 16px ui-monospace,monospace';
+  ctx.fillText(scanActive?'POKE → MEASURE':'POKE → SCAN',140,76);
   ctx.textAlign='left';
   modePillTex.needsUpdate=true;
 }
@@ -3160,7 +3440,7 @@ function drawModeHelpCard(scanActive){
   ctx.strokeStyle=accent;ctx.lineWidth=4;ctx.stroke();
 
   ctx.fillStyle=accent;ctx.font='bold 24px system-ui,sans-serif';
-  ctx.fillText(scanActive?'● SCAN MODE · CONTROLS':'■ MEASURE MODE · 90 FPS',24,42,512);
+  ctx.fillText(scanActive?'● SCAN MODE · CONTROLS':'■ MEASURE MODE · 90 Hz render',24,42,512);
   ctx.strokeStyle='rgba(148,163,184,0.28)';ctx.lineWidth=1.5;
   ctx.beginPath();ctx.moveTo(22,56);ctx.lineTo(538,56);ctx.stroke();
 
@@ -3168,8 +3448,8 @@ function drawModeHelpCard(scanActive){
     '• Look at AprilTags (300–359) to auto-lock (moving wake)',
     '• Grab & move tag/ruler → 90 Hz hand tracking',
     '• Poke [● REC ALL] or Right Fist → record all moving tags',
-    '• Hold ● below tag → path · Hold Pin → Time-Copy',
-    '• Poke [■ MEASURE] or Left Fist → switch to 90 FPS inspect',
+    '• Hover resting tag → Bouquet menu · Slide into ● / Pin (0.4 s)',
+    '• Poke [■ MEASURE] or Left Fist → switch to 90 Hz render inspect',
   ]:[
     '• Hover any tag/point → X/Y/Z, speed & 3D square',
     '• Pinch / Trigger point → pin & measure distance',
@@ -3196,7 +3476,8 @@ function toggleModeHelp(now=performance.now()){
 function updateModeAnchorPill(frameInputs,world,anPhase,asPhase,now){
   const anchored=Boolean(world)&&asPhase==='ready'&&(anPhase==='tracking'||anPhase==='created');
   if(!anchored){
-    modePillGroup.visible=false;hoveredModePill=false;hoveredModeMain=false;hoveredModeRecAll=false;hoveredModeInfo=false;hoveredModeFence=false;hoveredModeClear=false;hoveredModeColor=false;
+    modePillGroup.visible=false;hoveredModePill=false;hoveredModeDev=false;hoveredModeMain=false;hoveredModeRecAll=false;hoveredModeInfo=false;hoveredModeFence=false;hoveredModeClear=false;hoveredModeColor=false;
+    modeDevPokeSince=null;modeDevPokeConsumed=false;
     modePillPokeSince=null;modePillPokeConsumed=false;
     modeRecAllPokeSince=null;modeRecAllPokeConsumed=false;
     modeFencePokeSince=null;modeFencePokeConsumed=false;
@@ -3209,7 +3490,8 @@ function updateModeAnchorPill(frameInputs,world,anPhase,asPhase,now){
   }
   modePillGroup.visible=true;
   if(leaveConfirmState){
-    hoveredModePill=false;hoveredModeMain=false;hoveredModeRecAll=false;hoveredModeInfo=false;hoveredModeFence=false;hoveredModeClear=false;hoveredModeColor=false;
+    hoveredModePill=false;hoveredModeDev=false;hoveredModeMain=false;hoveredModeRecAll=false;hoveredModeInfo=false;hoveredModeFence=false;hoveredModeClear=false;hoveredModeColor=false;
+    modeDevPokeSince=null;modeDevPokeConsumed=false;
     modePillPokeSince=null;modePillPokeConsumed=false;
     modeRecAllPokeSince=null;modeRecAllPokeConsumed=false;
     modeFencePokeSince=null;modeFencePokeConsumed=false;
@@ -3219,19 +3501,21 @@ function updateModeAnchorPill(frameInputs,world,anPhase,asPhase,now){
     return;
   }
   const itemCount=userItemCount();
-  const probes=frameInputs.getProbesL();
+  const probes=frameInputs.getOriginPokeProbesL();
   const gx=modePillGroup.position.x,gy=modePillGroup.position.y,gz=modePillGroup.position.z;
   const distTo=(spr,px,py,pz)=>Math.hypot(px-(gx+spr.position.x),py-(gy+spr.position.y),pz-(gz+spr.position.z));
-  let bestDist=Infinity,bestRecAllDist=Infinity,bestInfoDist=Infinity,bestFenceDist=Infinity,bestClearDist=Infinity,bestColorDist=Infinity;
+  let bestDevDist=Infinity,bestDist=Infinity,bestRecAllDist=Infinity,bestInfoDist=Infinity,bestFenceDist=Infinity,bestClearDist=Infinity,bestColorDist=Infinity;
   for(const pr of probes){
     const px=pr.pos[0],py=pr.pos[1],pz=pr.pos[2];
+    const dDev=distTo(modeDevSprite,px,py,pz);
     const d=distTo(modePillSprite,px,py,pz);
     const dRec=distTo(modeRecAllSprite,px,py,pz);
     const di=distTo(modeInfoSprite,px,py,pz);
     const df=distTo(modeFenceSprite,px,py,pz);
     const dc=distTo(modeClearSprite,px,py,pz);
     const dCol=distTo(modeColorSprite,px,py,pz);
-    recordProbeProximity(pr.probeId,Math.min(d,dRec,di,df,dc,dCol));
+    recordProbeProximity(pr.probeId,Math.min(dDev,d,dRec,di,df,dc,dCol));
+    if(dDev<bestDevDist)bestDevDist=dDev;
     if(d<bestDist)bestDist=d;
     if(dRec<bestRecAllDist)bestRecAllDist=dRec;
     if(di<bestInfoDist)bestInfoDist=di;
@@ -3243,6 +3527,7 @@ function updateModeAnchorPill(frameInputs,world,anPhase,asPhase,now){
   // Exclusive closest-button arbitration so adjacent pills never double-trigger.
   let closestBtn=null,closestDist=Infinity;
   const consider=(id,dist,maxDist)=>{if(dist<maxDist&&dist<closestDist){closestDist=dist;closestBtn=id;}};
+  consider('dev',bestDevDist,0.038);
   consider('main',bestDist,0.042);
   consider('recAll',bestRecAllDist,0.040);
   consider('info',bestInfoDist,0.032);
@@ -3250,6 +3535,7 @@ function updateModeAnchorPill(frameInputs,world,anPhase,asPhase,now){
   consider('clear',bestClearDist,0.038);
   consider('color',bestColorDist,0.038);
 
+  hoveredModeDev=closestBtn==='dev';
   hoveredModeMain=closestBtn==='main';
   hoveredModeRecAll=closestBtn==='recAll';
   hoveredModeInfo=closestBtn==='info';
@@ -3258,6 +3544,7 @@ function updateModeAnchorPill(frameInputs,world,anPhase,asPhase,now){
   hoveredModeColor=closestBtn==='color';
   hoveredModePill=Boolean(closestBtn);
 
+  modeDevSprite.scale.set(hoveredModeDev?0.069:0.062,hoveredModeDev?0.034:0.030,1);
   modePillSprite.scale.set(hoveredModeMain?0.094:0.086,hoveredModeMain?0.034:0.030,1);
   modeRecAllSprite.scale.set(hoveredModeRecAll?0.092:0.084,hoveredModeRecAll?0.034:0.030,1);
   modeInfoSprite.scale.set(hoveredModeInfo?0.035:0.030,hoveredModeInfo?0.035:0.030,1);
@@ -3265,6 +3552,21 @@ function updateModeAnchorPill(frameInputs,world,anPhase,asPhase,now){
   modeFenceSprite.scale.set(hoveredModeFence?0.082:0.074,hoveredModeFence?0.034:0.030,1);
   modeClearSprite.scale.set(hoveredModeClear&&itemCount>0?0.082:0.074,hoveredModeClear&&itemCount>0?0.034:0.030,1);
   modeColorSprite.scale.set(hoveredModeColor?0.084:0.076,hoveredModeColor?0.034:0.030,1);
+
+  let devProg=0;
+  if(closestBtn==='dev'&&bestDevDist<0.034&&now>=modeDevCooldownUntil){
+    if(!modeDevPokeConsumed){
+      if(modeDevPokeSince==null)modeDevPokeSince=now;
+      devProg=Math.min(1,(now-modeDevPokeSince)/220);
+      if(devProg>=1){
+        modeDevPokeConsumed=true;modeDevPokeSince=null;modeDevCooldownUntil=now+650;
+        toggleDevMode();
+      }
+    }
+  }else{
+    modeDevPokeSince=null;
+    if(bestDevDist>0.048)modeDevPokeConsumed=false;
+  }
 
   let prog=0;
   if(closestBtn==='main'&&bestDist<0.036&&now>=modePillCooldownUntil){
@@ -3358,6 +3660,7 @@ function updateModeAnchorPill(frameInputs,world,anPhase,asPhase,now){
 
   let activeRecCount=0;
   for(const e of movableTools.values())if(isEntryRecording(e))activeRecCount++;
+  drawModeDevBtn(devModeEnabled,hoveredModeDev,devProg);
   drawModePillCard(extraScanActive,hoveredModeMain,prog);
   drawModeRecAllBtn(recordAllActive,activeRecCount,hoveredModeRecAll,recAllProg);
   if(perimeterFence){
@@ -3397,6 +3700,725 @@ function setDevDisplayPred(enabled){
   showHudToast(devDisplayPredEnabled?'DEV · DISP PRED: ON':'DEV · DISP PRED: RAW (OFF)',devDisplayPredEnabled?'#38bdf8':'#f43f5e',1500);
 }
 
+// Faint raw measurement points (DEV dock RAW PTS): shows the real optical samples between the 5 mm trail vertices.
+const RAW_DOT_CAP=120000;
+const rawDotPos=new Float32Array(RAW_DOT_CAP*3),rawDotCol=new Float32Array(RAW_DOT_CAP*3);
+let rawDotHead=0,rawDotCount=0,rawDotsEnabled=false,rawDotDirtyFrom=0,rawDotDirtyTo=0,rawDotDirtyAll=false;
+const rawDotPosAttr=new THREE.BufferAttribute(rawDotPos,3).setUsage(THREE.DynamicDrawUsage);
+const rawDotColAttr=new THREE.BufferAttribute(rawDotCol,3).setUsage(THREE.DynamicDrawUsage);
+const rawDotGeo=new THREE.BufferGeometry();
+rawDotGeo.setAttribute('position',rawDotPosAttr);
+rawDotGeo.setAttribute('color',rawDotColAttr);
+rawDotGeo.setDrawRange(0,0);
+const rawDots=new THREE.Points(rawDotGeo,new THREE.PointsMaterial({size:0.0026,sizeAttenuation:true,vertexColors:true,transparent:true,opacity:0.38,depthWrite:false}));
+rawDots.frustumCulled=false;rawDots.visible=false;rawDots.renderOrder=3;
+root.add(rawDots);
+const _rawDotColor=new THREE.Color();
+function pushRawDot(x,y,z,hex){
+  const i=rawDotHead;
+  rawDotPos[i*3]=x;rawDotPos[i*3+1]=y;rawDotPos[i*3+2]=z;
+  _rawDotColor.setHex(hex);
+  rawDotCol[i*3]=_rawDotColor.r;rawDotCol[i*3+1]=_rawDotColor.g;rawDotCol[i*3+2]=_rawDotColor.b;
+  if(rawDotCount<RAW_DOT_CAP)rawDotCount++;
+  if(rawDotDirtyTo<=rawDotDirtyFrom){rawDotDirtyFrom=i;rawDotDirtyTo=i+1;}
+  else if(i===rawDotDirtyTo)rawDotDirtyTo=i+1;
+  else rawDotDirtyAll=true;
+  rawDotHead=(rawDotHead+1)%RAW_DOT_CAP;
+  if(rawDotHead===0)rawDotDirtyAll=true;
+}
+function flushRawDots(){
+  if(!rawDotsEnabled)return;
+  if(rawDotDirtyAll){
+    rawDotPosAttr.clearUpdateRanges();rawDotColAttr.clearUpdateRanges();
+    rawDotPosAttr.needsUpdate=true;rawDotColAttr.needsUpdate=true;
+  }else if(rawDotDirtyTo>rawDotDirtyFrom){
+    const n=rawDotDirtyTo-rawDotDirtyFrom;
+    rawDotPosAttr.clearUpdateRanges();rawDotColAttr.clearUpdateRanges();
+    rawDotPosAttr.addUpdateRange(rawDotDirtyFrom*3,n*3);rawDotColAttr.addUpdateRange(rawDotDirtyFrom*3,n*3);
+    rawDotPosAttr.needsUpdate=true;rawDotColAttr.needsUpdate=true;
+  }else return;
+  rawDotDirtyFrom=0;rawDotDirtyTo=0;rawDotDirtyAll=false;
+  rawDotGeo.setDrawRange(0,rawDotCount);
+}
+function resetRawDots(){
+  rawDotHead=0;rawDotCount=0;rawDotDirtyFrom=0;rawDotDirtyTo=0;rawDotDirtyAll=true;
+  rawDotGeo.setDrawRange(0,0);
+}
+function setRawDots(enabled){
+  rawDotsEnabled=Boolean(enabled);
+  rawDots.visible=rawDotsEnabled;
+  if(rawDotsEnabled&&typeof trailZoomActive==='function'&&trailZoomActive()&&trailZoomState.rawCount===0&&typeof populateZoomRawDots==='function'){
+    populateZoomRawDots();
+  }
+  if(typeof zoomRawDots!=='undefined')zoomRawDots.visible=rawDotsEnabled&&trailZoomState.active&&trailZoomState.rawCount>0;
+  rawDotDirtyAll=true;
+  playModeTick(rawDotsEnabled?'scan':'pin');
+  showHudToast(rawDotsEnabled?'DEV · RAW POINTS: ON':'DEV · RAW POINTS: OFF',rawDotsEnabled?'#f87171':'#94a3b8',1500);
+}
+
+// --- Spatial Subsegment Zoom (3D Loupe in MEASURE Mode) ---
+// Lets the user grab any subsegment of a recorded trail with two hands, lift it freely in 3D space
+// (6DOF translate + rotate + uniform scale), inspect & pin in real L-frame coordinates, and return to 1:1.
+const ZOOM_TUBE_CAP=12000;
+const ZOOM_RAW_CAP=24000;
+const ZOOM_BADGE_W_M=0.188,ZOOM_BADGE_H_M=0.044;
+const zoomRoot=new THREE.Group();
+zoomRoot.visible=false;
+root.add(zoomRoot);
+
+const zoomContentGroup=new THREE.Group();
+zoomRoot.add(zoomContentGroup);
+
+let zoomTrailTube=null;
+const zoomLocalPositions=new Float32Array(ZOOM_TUBE_CAP*3);
+const zoomLocalRadii=new Float32Array(ZOOM_TUBE_CAP);
+const zoomLocalFades=new Float32Array(ZOOM_TUBE_CAP);
+
+const zoomDotMat=new THREE.MeshBasicMaterial({color:0xffffff,transparent:true,opacity:0.95,depthWrite:true});
+const zoomDotsMesh=new THREE.InstancedMesh(_waypointDotGeo,zoomDotMat,MAX_TRAIL_WAYPOINTS);
+zoomDotsMesh.count=0;
+zoomDotsMesh.frustumCulled=false;
+zoomDotsMesh.renderOrder=6;
+zoomContentGroup.add(zoomDotsMesh);
+
+const zoomRawPos=new Float32Array(ZOOM_RAW_CAP*3);
+const zoomRawCol=new Float32Array(ZOOM_RAW_CAP*3);
+const zoomRawPosAttr=new THREE.BufferAttribute(zoomRawPos,3).setUsage(THREE.DynamicDrawUsage);
+const zoomRawColAttr=new THREE.BufferAttribute(zoomRawCol,3).setUsage(THREE.DynamicDrawUsage);
+const zoomRawGeo=new THREE.BufferGeometry();
+zoomRawGeo.setAttribute('position',zoomRawPosAttr);
+zoomRawGeo.setAttribute('color',zoomRawColAttr);
+zoomRawGeo.setDrawRange(0,0);
+// Same optical / yellow-fused colors as rawDots, clearly legible inside the zoomed subsegment (even when LINE = 0%).
+const zoomRawDots=new THREE.Points(zoomRawGeo,new THREE.PointsMaterial({
+  size:0.0034,sizeAttenuation:true,vertexColors:true,transparent:true,opacity:0.68,depthWrite:false,
+}));
+zoomRawDots.frustumCulled=false;
+zoomRawDots.visible=false;
+zoomRawDots.renderOrder=6;
+zoomContentGroup.add(zoomRawDots);
+
+// Subtle visual tether lines connecting the real 1:1 cut endpoints to the lifted/zoomed endpoints.
+const zoomTetherMat=new THREE.MeshBasicMaterial({color:0x38bdf8,transparent:true,opacity:0.46,depthWrite:false});
+const zoomTetherA=new THREE.Mesh(_rodGeo,zoomTetherMat);
+const zoomTetherB=new THREE.Mesh(_rodGeo,zoomTetherMat);
+zoomTetherA.renderOrder=4;zoomTetherB.renderOrder=4;
+zoomRoot.add(zoomTetherA);zoomRoot.add(zoomTetherB);
+
+const zoomAnchorDotMat=new THREE.MeshBasicMaterial({color:0x38bdf8,transparent:true,opacity:0.75,depthWrite:false});
+const zoomAnchorDotA=new THREE.Mesh(_waypointDotGeo,zoomAnchorDotMat);
+const zoomAnchorDotB=new THREE.Mesh(_waypointDotGeo,zoomAnchorDotMat);
+zoomAnchorDotA.scale.setScalar(0.0034);zoomAnchorDotB.scale.setScalar(0.0034);
+zoomRoot.add(zoomAnchorDotA);zoomRoot.add(zoomAnchorDotB);
+
+// Two clearly visible 3D Grab Handles at the ends of the zoomed subsegment.
+// Pinching BOTH handles smoothly moves, rotates, and scales the segment; the interior stays 100% free for scrubbing/pinning.
+const _zoomHandleRingGeo=new THREE.RingGeometry(0.0135,0.0185,28);
+const zoomHandleCoreMatA=new THREE.MeshBasicMaterial({color:0x38bdf8,transparent:true,opacity:0.72,depthTest:false,depthWrite:false});
+const zoomHandleCoreMatB=new THREE.MeshBasicMaterial({color:0x38bdf8,transparent:true,opacity:0.72,depthTest:false,depthWrite:false});
+const zoomHandleRingMatA=new THREE.MeshBasicMaterial({color:0xe0f2fe,side:THREE.DoubleSide,transparent:true,opacity:0.94,depthTest:false,depthWrite:false});
+const zoomHandleRingMatB=new THREE.MeshBasicMaterial({color:0xe0f2fe,side:THREE.DoubleSide,transparent:true,opacity:0.94,depthTest:false,depthWrite:false});
+const zoomHandleGroupA=new THREE.Group();
+const zoomHandleGroupB=new THREE.Group();
+const zoomHandleCoreA=new THREE.Mesh(_waypointDotGeo,zoomHandleCoreMatA);
+const zoomHandleCoreB=new THREE.Mesh(_waypointDotGeo,zoomHandleCoreMatB);
+zoomHandleCoreA.scale.setScalar(0.0105);zoomHandleCoreB.scale.setScalar(0.0105);
+const zoomHandleRingA=new THREE.Mesh(_zoomHandleRingGeo,zoomHandleRingMatA);
+const zoomHandleRingB=new THREE.Mesh(_zoomHandleRingGeo,zoomHandleRingMatB);
+zoomHandleGroupA.add(zoomHandleCoreA);zoomHandleGroupA.add(zoomHandleRingA);
+zoomHandleGroupB.add(zoomHandleCoreB);zoomHandleGroupB.add(zoomHandleRingB);
+zoomHandleGroupA.renderOrder=14;zoomHandleGroupB.renderOrder=14;
+zoomRoot.add(zoomHandleGroupA);zoomRoot.add(zoomHandleGroupB);
+const zoomHandleStemMat=new THREE.MeshBasicMaterial({color:0x38bdf8,transparent:true,opacity:0.70,depthWrite:false});
+const zoomHandleStemA=new THREE.Mesh(_rodGeo,zoomHandleStemMat);
+const zoomHandleStemB=new THREE.Mesh(_rodGeo,zoomHandleStemMat);
+zoomHandleStemA.visible=false;zoomHandleStemB.visible=false;
+zoomHandleStemA.renderOrder=10;zoomHandleStemB.renderOrder=10;
+zoomRoot.add(zoomHandleStemA);zoomRoot.add(zoomHandleStemB);
+
+// Floating explicit [🔍 ZOOM] launch pill shown in MEASURE mode whenever 2+ pins sit on the same trail strand.
+const ZOOM_LAUNCH_W_M=0.112,ZOOM_LAUNCH_H_M=0.038;
+const zoomLaunchCanvas=document.createElement('canvas');
+zoomLaunchCanvas.width=320;zoomLaunchCanvas.height=108;
+const zoomLaunchTex=new THREE.CanvasTexture(zoomLaunchCanvas);
+zoomLaunchTex.colorSpace=THREE.SRGBColorSpace;
+const zoomLaunchMat=new THREE.SpriteMaterial({map:zoomLaunchTex,transparent:true,depthTest:false,depthWrite:false});
+const zoomLaunchSprite=new THREE.Sprite(zoomLaunchMat);
+zoomLaunchSprite.scale.set(ZOOM_LAUNCH_W_M,ZOOM_LAUNCH_H_M,1);
+zoomLaunchSprite.visible=false;
+zoomLaunchSprite.renderOrder=16;
+root.add(zoomLaunchSprite);
+let zoomLaunchPosL=null,zoomLaunchHoldSinceMs=null,zoomLaunchCooldownUntil=0,zoomLaunchLastKey='';
+function drawZoomLaunchPill(progress,hot){
+  const ctx=zoomLaunchCanvas.getContext('2d');
+  const w=zoomLaunchCanvas.width,h=zoomLaunchCanvas.height;
+  ctx.clearRect(0,0,w,h);
+  ctx.fillStyle=hot?'rgba(14,116,144,0.95)':'rgba(15,23,42,0.94)';
+  ctx.strokeStyle=hot?'#7dd3fc':'#38bdf8';
+  ctx.lineWidth=4;
+  ctx.beginPath();
+  ctx.roundRect(6,6,w-12,h-12,22);
+  ctx.fill();ctx.stroke();
+  if(progress>0){
+    ctx.save();
+    ctx.beginPath();
+    ctx.roundRect(8,8,w-16,h-16,20);
+    ctx.clip();
+    ctx.fillStyle='rgba(56,189,248,0.48)';
+    ctx.fillRect(8,8,(w-16)*Math.min(1,progress),h-16);
+    ctx.restore();
+  }
+  ctx.textBaseline='middle';ctx.textAlign='center';
+  ctx.fillStyle='#f8fafc';
+  ctx.font='700 32px system-ui,sans-serif';
+  ctx.fillText('🔍 ZOOM',w/2,44);
+  ctx.fillStyle=hot?'#e0f2fe':'#94a3b8';
+  ctx.font='600 18px system-ui,sans-serif';
+  ctx.fillText(progress>0?'HOLD…':'POKE TO LIFT',w/2,80);
+  zoomLaunchTex.needsUpdate=true;
+}
+
+// Magenta mirror dots + gossamer tether threads connecting every pin placed inside zoom back to its exact 1:1 point on the original trail.
+const MAX_PINNED_POINTS=6;
+const zoomOrigPinMat=new THREE.MeshBasicMaterial({color:0xe879f9,transparent:true,opacity:0.95,depthTest:false,depthWrite:false});
+const zoomOrigPinDots=new THREE.InstancedMesh(_waypointDotGeo,zoomOrigPinMat,MAX_PINNED_POINTS);
+zoomOrigPinDots.count=0;
+zoomOrigPinDots.frustumCulled=false;
+zoomOrigPinDots.renderOrder=8;
+zoomRoot.add(zoomOrigPinDots);
+
+const zoomPinTetherPos=new Float32Array(MAX_PINNED_POINTS*2*3);
+const zoomPinTetherGeo=new THREE.BufferGeometry();
+zoomPinTetherGeo.setAttribute('position',new THREE.BufferAttribute(zoomPinTetherPos,3));
+zoomPinTetherGeo.setDrawRange(0,0);
+const zoomPinTetherMat=new THREE.LineBasicMaterial({color:0xe879f9,transparent:true,opacity:0.42,depthWrite:false});
+const zoomPinTetherLines=new THREE.LineSegments(zoomPinTetherGeo,zoomPinTetherMat);
+zoomPinTetherLines.frustumCulled=false;
+zoomPinTetherLines.renderOrder=7;
+zoomRoot.add(zoomPinTetherLines);
+
+// Live finger hover projection on the 1:1 original trail + subtle gossamer thread from the hovered zoomed point.
+const _zoomOrigHoverRingGeo=new THREE.RingGeometry(0.0054,0.0078,24);
+const zoomOrigHoverDotMat=new THREE.MeshBasicMaterial({color:0xfbbf24,transparent:true,opacity:0.96,depthTest:false,depthWrite:false});
+const zoomOrigHoverRingMat=new THREE.MeshBasicMaterial({color:0xfbbf24,side:THREE.DoubleSide,transparent:true,opacity:0.78,depthTest:false,depthWrite:false});
+const zoomOrigHoverGroup=new THREE.Group();
+const zoomOrigHoverDot=new THREE.Mesh(_waypointDotGeo,zoomOrigHoverDotMat);
+zoomOrigHoverDot.scale.setScalar(0.0040);
+const zoomOrigHoverRing=new THREE.Mesh(_zoomOrigHoverRingGeo,zoomOrigHoverRingMat);
+zoomOrigHoverGroup.add(zoomOrigHoverDot);zoomOrigHoverGroup.add(zoomOrigHoverRing);
+zoomOrigHoverGroup.visible=false;
+zoomOrigHoverGroup.renderOrder=11;
+zoomRoot.add(zoomOrigHoverGroup);
+
+const zoomHoverTetherPos=new Float32Array(6);
+const zoomHoverTetherGeo=new THREE.BufferGeometry();
+zoomHoverTetherGeo.setAttribute('position',new THREE.BufferAttribute(zoomHoverTetherPos,3));
+const zoomHoverTetherMat=new THREE.LineBasicMaterial({color:0xfbbf24,transparent:true,opacity:0.30,depthWrite:false});
+const zoomHoverTetherLine=new THREE.Line(zoomHoverTetherGeo,zoomHoverTetherMat);
+zoomHoverTetherLine.visible=false;
+zoomHoverTetherLine.frustumCulled=false;
+zoomHoverTetherLine.renderOrder=7;
+zoomRoot.add(zoomHoverTetherLine);
+
+// Clear visual pinch-grip confirmation markers at left/right fingertips in MEASURE mode:
+// Cyan = 1 hand gripping (ready for 2nd hand), Bright Green = both hands locked in 2-hand zoom/move.
+const _pinchGripRingGeo=new THREE.RingGeometry(0.0085,0.0135,24);
+const pinchGripMatL=new THREE.MeshBasicMaterial({color:0x38bdf8,side:THREE.DoubleSide,transparent:true,opacity:0.92,depthTest:false,depthWrite:false});
+const pinchGripMatR=new THREE.MeshBasicMaterial({color:0x38bdf8,side:THREE.DoubleSide,transparent:true,opacity:0.92,depthTest:false,depthWrite:false});
+const pinchGripDotMatL=new THREE.MeshBasicMaterial({color:0x38bdf8,transparent:true,opacity:0.95,depthTest:false,depthWrite:false});
+const pinchGripDotMatR=new THREE.MeshBasicMaterial({color:0x38bdf8,transparent:true,opacity:0.95,depthTest:false,depthWrite:false});
+const pinchGripGroupL=new THREE.Group();
+const pinchGripGroupR=new THREE.Group();
+const pinchGripRingL=new THREE.Mesh(_pinchGripRingGeo,pinchGripMatL);
+const pinchGripRingR=new THREE.Mesh(_pinchGripRingGeo,pinchGripMatR);
+const pinchGripCoreL=new THREE.Mesh(_waypointDotGeo,pinchGripDotMatL);
+const pinchGripCoreR=new THREE.Mesh(_waypointDotGeo,pinchGripDotMatR);
+pinchGripCoreL.scale.setScalar(0.0042);pinchGripCoreR.scale.setScalar(0.0042);
+pinchGripGroupL.add(pinchGripRingL);pinchGripGroupL.add(pinchGripCoreL);
+pinchGripGroupR.add(pinchGripRingR);pinchGripGroupR.add(pinchGripCoreR);
+pinchGripGroupL.visible=false;pinchGripGroupR.visible=false;
+pinchGripGroupL.renderOrder=15;pinchGripGroupR.renderOrder=15;
+root.add(pinchGripGroupL);root.add(pinchGripGroupR);
+
+// Floating scale badge + [1:1 XY] & [× EXIT] hold buttons, offset safely clear of measurement points.
+const zoomBadgeCanvas=document.createElement('canvas');
+zoomBadgeCanvas.width=640;zoomBadgeCanvas.height=152;
+const zoomBadgeTex=new THREE.CanvasTexture(zoomBadgeCanvas);
+zoomBadgeTex.colorSpace=THREE.SRGBColorSpace;
+const zoomBadgeMat=new THREE.SpriteMaterial({map:zoomBadgeTex,transparent:true,depthTest:false,depthWrite:false});
+const zoomBadgeSprite=new THREE.Sprite(zoomBadgeMat);
+zoomBadgeSprite.scale.set(ZOOM_BADGE_W_M,ZOOM_BADGE_H_M,1);
+zoomBadgeSprite.renderOrder=16;
+zoomRoot.add(zoomBadgeSprite);
+
+// Co-rotating mini L-frame X/Y/Z axis compass next to the scale badge so real "Up / Floor" stays clear under 3D rotation.
+const zoomAxesGroup=new THREE.Group();
+zoomAxesGroup.renderOrder=16;
+const _zAxisLen=0.022,_zAxisR=0.00095;
+const zoomAxisX=new THREE.Mesh(_rodGeo,new THREE.MeshBasicMaterial({color:0xef4444,depthTest:false}));
+const zoomAxisY=new THREE.Mesh(_rodGeo,new THREE.MeshBasicMaterial({color:0x22c55e,depthTest:false}));
+const zoomAxisZ=new THREE.Mesh(_rodGeo,new THREE.MeshBasicMaterial({color:0x38bdf8,depthTest:false}));
+setRodSegment(zoomAxisX,0,0,0,_zAxisLen,0,0,_zAxisR);
+setRodSegment(zoomAxisY,0,0,0,0,_zAxisLen,0,_zAxisR);
+setRodSegment(zoomAxisZ,0,0,0,0,0,_zAxisLen,_zAxisR);
+zoomAxesGroup.add(zoomAxisX);zoomAxesGroup.add(zoomAxisY);zoomAxesGroup.add(zoomAxisZ);
+zoomRoot.add(zoomAxesGroup);
+
+const trailZoomState={
+  active:false,
+  returning:false,
+  returnStartMs:0,
+  returnFromTf:null,
+  sub:null,
+  entry:null,
+  tf:null,
+  activeWaypoints:[],
+  rawCount:0,
+  exitHoldSinceMs:null,
+  oneToOneHoldSinceMs:null,
+  oneToOneCooldownUntil:0,
+  exitBadgePosL:null,
+  oneToOnePillPosL:null,
+  exitPillPosL:null,
+  handleAL:null,
+  handleBL:null,
+  lastBadgeKey:'',
+  lastTubeScale:0,
+  lastResampleScale:0,
+};
+const measurePinchCtrl=createMeasurePinchZoomController();
+
+function trailZoomActive(){
+  return trailZoomState.active&&Boolean(trailZoomState.tf)&&Boolean(trailZoomState.sub);
+}
+
+function isWpInActiveZoom(wp){
+  if(!trailZoomActive()||!wp)return false;
+  const sub=trailZoomState.sub;
+  if(!wp.isTrailPoint||wp.tagId!==sub.tagId||wp.segmentIndex!==sub.segmentIndex)return false;
+  // Exclude the two outer cut boundary endpoints inside zoom mode: they are already represented
+  // by the two visible 3D grab handles + tether lines, keeping the zoomed workspace clean and
+  // free of endpoint pin cards / cross-span rails until the user pins new interior points.
+  if(wp===sub.boundaryWpA||wp===sub.boundaryWpB)return false;
+  if(Number.isFinite(wp.lineSeq))return wp.lineSeq>sub.minSeq&&wp.lineSeq<sub.maxSeq;
+  return sub.waypoints.includes(wp);
+}
+
+function displayPointL(pL){
+  if(!trailZoomActive())return pL;
+  return mapLToZoom(trailZoomState.tf,pL);
+}
+
+function displayPoseL(mat4L){
+  if(!trailZoomActive())return mat4L;
+  return mapPoseLToZoom(trailZoomState.tf,mat4L);
+}
+
+function drawTrailZoomBadge(scale,oneToOneProgress,oneToOneHot,exitProgress,exitHot){
+  const ctx=zoomBadgeCanvas.getContext('2d');
+  const w=zoomBadgeCanvas.width,h=zoomBadgeCanvas.height;
+  ctx.clearRect(0,0,w,h);
+  // Dark translucent pill background
+  ctx.fillStyle='rgba(15,23,42,0.92)';
+  ctx.strokeStyle=exitHot?'#f87171':(oneToOneHot?'#38bdf8':'#475569');
+  ctx.lineWidth=4;
+  ctx.beginPath();
+  ctx.roundRect(6,6,w-12,h-12,24);
+  ctx.fill();ctx.stroke();
+
+  // Left section: Zoom/Scale factor & real-world scale readout (supports both loupe >1x and bird's-eye <1x)
+  const cmRealMm=10/Math.max(0.01,scale);
+  ctx.textBaseline='middle';
+  ctx.textAlign='left';
+  ctx.fillStyle='#38bdf8';
+  ctx.font='700 32px system-ui,sans-serif';
+  if(scale<0.95){
+    const invRatio=1/Math.max(0.01,scale);
+    ctx.fillText(`SCALE 1:${invRatio>=10?invRatio.toFixed(0):invRatio.toFixed(1)}`,22,52);
+    ctx.fillStyle='#cbd5e1';
+    ctx.font='600 21px ui-monospace,monospace';
+    const dmRealCm=10/Math.max(0.01,scale);
+    ctx.fillText(`10 cm = ${dmRealCm>=100?(dmRealCm/100).toFixed(2)+' m':dmRealCm.toFixed(0)+' cm'}`,22,104);
+  }else{
+    ctx.fillText(`ZOOM ${scale.toFixed(1)}×`,22,52);
+    ctx.fillStyle='#cbd5e1';
+    ctx.font='600 22px ui-monospace,monospace';
+    ctx.fillText(`1 cm = ${cmRealMm>=10?cmRealMm.toFixed(1):cmRealMm.toFixed(2)} mm`,22,104);
+  }
+
+  // Middle button: [1:1 XY] — snap scale to 1:1 leveled in the current XY plane (stays in zoom mode)
+  const b1x=304,b1y=22,b1w=152,b1h=108;
+  ctx.fillStyle=oneToOneHot?'rgba(56,189,248,0.28)':'rgba(30,41,59,0.95)';
+  ctx.strokeStyle=oneToOneHot?'#38bdf8':'#64748b';
+  ctx.lineWidth=3;
+  ctx.beginPath();
+  ctx.roundRect(b1x,b1y,b1w,b1h,18);
+  ctx.fill();ctx.stroke();
+
+  if(oneToOneProgress>0){
+    ctx.save();
+    ctx.beginPath();
+    ctx.roundRect(b1x+2,b1y+2,b1w-4,b1h-4,16);
+    ctx.clip();
+    ctx.fillStyle='rgba(56,189,248,0.52)';
+    ctx.fillRect(b1x+2,b1y+2,(b1w-4)*Math.min(1,oneToOneProgress),b1h-4);
+    ctx.restore();
+  }
+
+  ctx.textAlign='center';
+  ctx.fillStyle=oneToOneHot?'#e0f2fe':'#f8fafc';
+  ctx.font='700 32px system-ui,sans-serif';
+  ctx.fillText('1:1',b1x+b1w/2,b1y+44);
+  ctx.fillStyle='#94a3b8';
+  ctx.font='600 18px system-ui,sans-serif';
+  ctx.fillText(oneToOneProgress>0?'HOLD…':'XY FLAT',b1x+b1w/2,b1y+84);
+
+  // Right button: [× EXIT] — animate back to original trail and close zoom mode
+  const b2x=468,b2y=22,b2w=152,b2h=108;
+  ctx.fillStyle=exitHot?'rgba(239,68,68,0.30)':'rgba(30,41,59,0.95)';
+  ctx.strokeStyle=exitHot?'#f87171':'#64748b';
+  ctx.lineWidth=3;
+  ctx.beginPath();
+  ctx.roundRect(b2x,b2y,b2w,b2h,18);
+  ctx.fill();ctx.stroke();
+
+  if(exitProgress>0){
+    ctx.save();
+    ctx.beginPath();
+    ctx.roundRect(b2x+2,b2y+2,b2w-4,b2h-4,16);
+    ctx.clip();
+    ctx.fillStyle='rgba(239,68,68,0.55)';
+    ctx.fillRect(b2x+2,b2y+2,(b2w-4)*Math.min(1,exitProgress),b2h-4);
+    ctx.restore();
+  }
+
+  ctx.textAlign='center';
+  ctx.fillStyle=exitHot?'#fecaca':'#f8fafc';
+  ctx.font='700 30px system-ui,sans-serif';
+  ctx.fillText('× EXIT',b2x+b2w/2,b2y+44);
+  ctx.fillStyle='#94a3b8';
+  ctx.font='600 18px system-ui,sans-serif';
+  ctx.fillText(exitProgress>0?'HOLD…':'ZURÜCK',b2x+b2w/2,b2y+84);
+  zoomBadgeTex.needsUpdate=true;
+}
+
+function syncZoomSubsegmentGeometry({forceResample=false}={}){
+  const sub=trailZoomState.sub;
+  const tf=trailZoomState.tf;
+  const entry=trailZoomState.entry;
+  if(!sub||!tf||!entry)return;
+  if(!zoomTrailTube){
+    zoomTrailTube=createPathTubeMesh(ZOOM_TUBE_CAP,trailLineMat,{
+      radius:PATHLINE_DEFAULTS.lineRadiusM,
+      sides:PATHLINE_DEFAULTS.lineSides,
+      vertexColors:true,
+      dashAttribute:true,
+      fadeAttribute:true,
+      renderOrder:5,
+    });
+    zoomContentGroup.add(zoomTrailTube.mesh);
+  }
+  const count=Math.min(sub.count,ZOOM_TUBE_CAP);
+  const s=Math.max(TRAIL_ZOOM_DEFAULTS.minScale,tf.scale);
+  // Keep tube visually crisp both when magnifying (>1x) and shrinking multi-meter paths (<1x).
+  const localRadius=s>=1
+    ?(PATHLINE_DEFAULTS.lineRadiusM/Math.pow(s,0.78))
+    :(PATHLINE_DEFAULTS.lineRadiusM/Math.pow(s,0.88));
+  for(let i=0;i<count;i++){
+    zoomLocalPositions[i*3]=sub.positions[i*3]-sub.anchorL[0];
+    zoomLocalPositions[i*3+1]=sub.positions[i*3+1]-sub.anchorL[1];
+    zoomLocalPositions[i*3+2]=sub.positions[i*3+2]-sub.anchorL[2];
+    zoomLocalRadii[i]=localRadius;
+    zoomLocalFades[i]=1.0;
+  }
+  zoomTrailTube.syncFromPositions(zoomLocalPositions,count,{
+    radii:zoomLocalRadii,
+    colors:sub.colors,
+    outsideFlags:sub.outside,
+    fades:zoomLocalFades,
+    breakFlags:sub.breaks,
+    fromIndex:0,
+  });
+  trailZoomState.lastTubeScale=s;
+
+  // Dynamically resample interior pickable waypoints according to current scale
+  // (denser when magnified for finer sampling, coarser when compacted for bird's-eye overview;
+  // both cut boundary endpoints stay fixed anchors and are never re-pinned).
+  const needResample=forceResample||trailZoomState.lastResampleScale<=0||
+    Math.abs(s-trailZoomState.lastResampleScale)>trailZoomState.lastResampleScale*0.12;
+  if(needResample){
+    const pinnedWps=[];
+    for(const pin of pinnedPoints.values())pinnedWps.push(pin.wp);
+    trailZoomState.activeWaypoints=resampleZoomWaypoints(sub,s,{pinnedWps});
+    trailZoomState.lastResampleScale=s;
+  }
+
+  // Waypoint dots inside the zoomed subsegment (constant comfortable world dot size).
+  const dotR=PATHLINE_DEFAULTS.waypointDotRadiusM/s;
+  const wps=trailZoomState.activeWaypoints;
+  const wpCount=Math.min(wps.length,MAX_TRAIL_WAYPOINTS);
+  zoomDotsMesh.count=wpCount;
+  for(let i=0;i<wpCount;i++){
+    const wp=wps[i];
+    _tmpMat4.makeScale(dotR,dotR,dotR).setPosition(
+      wp.centerL[0]-sub.anchorL[0],
+      wp.centerL[1]-sub.anchorL[1],
+      wp.centerL[2]-sub.anchorL[2],
+    );
+    zoomDotsMesh.setMatrixAt(i,_tmpMat4);
+    zoomDotsMesh.setColorAt(i,waypointDotColorFor(entry,wp));
+  }
+  zoomDotsMesh.instanceMatrix.needsUpdate=true;
+  if(zoomDotsMesh.instanceColor)zoomDotsMesh.instanceColor.needsUpdate=true;
+}
+
+function populateZoomRawDots(){
+  const sub=trailZoomState.sub;
+  const entry=trailZoomState.entry;
+  if(!sub||!entry||!sub.rawPositions){
+    trailZoomState.rawCount=0;
+    zoomRawGeo.setDrawRange(0,0);
+    zoomRawDots.visible=false;
+    return;
+  }
+  const n=Math.min(Math.floor(sub.rawPositions.length/3),ZOOM_RAW_CAP);
+  const tagHex=entry.theme.hex;
+  const fusedHex=0xfacc15;
+  const srcs=sub.rawSources;
+  for(let i=0;i<n;i++){
+    zoomRawPos[i*3]=sub.rawPositions[i*3]-sub.anchorL[0];
+    zoomRawPos[i*3+1]=sub.rawPositions[i*3+1]-sub.anchorL[1];
+    zoomRawPos[i*3+2]=sub.rawPositions[i*3+2]-sub.anchorL[2];
+    _rawDotColor.setHex((srcs&&srcs[i]===REC_SOURCE.fused)?fusedHex:tagHex);
+    zoomRawCol[i*3]=_rawDotColor.r;
+    zoomRawCol[i*3+1]=_rawDotColor.g;
+    zoomRawCol[i*3+2]=_rawDotColor.b;
+  }
+  trailZoomState.rawCount=n;
+  zoomRawPosAttr.clearUpdateRanges();zoomRawColAttr.clearUpdateRanges();
+  zoomRawPosAttr.needsUpdate=true;zoomRawColAttr.needsUpdate=true;
+  zoomRawGeo.setDrawRange(0,n);
+  zoomRawDots.visible=rawDotsEnabled&&trailZoomState.active&&n>0;
+}
+
+function applyTrailZoomTransform(tf,{refreshPins=true}={}){
+  const sub=trailZoomState.sub;
+  if(!sub||!tf)return;
+  trailZoomState.tf=tf;
+  zoomContentGroup.position.set(tf.targetL[0],tf.targetL[1],tf.targetL[2]);
+  zoomContentGroup.quaternion.set(tf.quat[0],tf.quat[1],tf.quat[2],tf.quat[3]);
+  zoomContentGroup.scale.setScalar(tf.scale);
+
+  // Re-normalize tube radius & waypoint dot radius whenever scale changes noticeably.
+  if(Math.abs(tf.scale-trailZoomState.lastTubeScale)>Math.max(0.06,trailZoomState.lastTubeScale*0.04)){
+    syncZoomSubsegmentGeometry();
+  }
+
+  // Update visual tether lines & visible 3D Grab Handles at both ends of the zoomed segment.
+  const {handleAL,handleBL,endAL:zA,endBL:zB}=computeZoomHandlePositions(tf,sub);
+  trailZoomState.handleAL=handleAL;
+  trailZoomState.handleBL=handleBL;
+  setRodSegment(zoomTetherA,sub.startPosL[0],sub.startPosL[1],sub.startPosL[2],zA[0],zA[1],zA[2],0.00065);
+  setRodSegment(zoomTetherB,sub.endPosL[0],sub.endPosL[1],sub.endPosL[2],zB[0],zB[1],zB[2],0.00065);
+  zoomAnchorDotA.position.set(sub.startPosL[0],sub.startPosL[1],sub.startPosL[2]);
+  zoomAnchorDotB.position.set(sub.endPosL[0],sub.endPosL[1],sub.endPosL[2]);
+  zoomHandleGroupA.position.set(handleAL[0],handleAL[1],handleAL[2]);
+  zoomHandleGroupB.position.set(handleBL[0],handleBL[1],handleBL[2]);
+  const stemDistA=Math.hypot(handleAL[0]-zA[0],handleAL[1]-zA[1],handleAL[2]-zA[2]);
+  const stemDistB=Math.hypot(handleBL[0]-zB[0],handleBL[1]-zB[1],handleBL[2]-zB[2]);
+  zoomHandleStemA.visible=stemDistA>0.005;
+  zoomHandleStemB.visible=stemDistB>0.005;
+  if(zoomHandleStemA.visible)setRodSegment(zoomHandleStemA,zA[0],zA[1],zA[2],handleAL[0],handleAL[1],handleAL[2],0.0012);
+  if(zoomHandleStemB.visible)setRodSegment(zoomHandleStemB,zB[0],zB[1],zB[2],handleBL[0],handleBL[1],handleBL[2],0.0012);
+
+  if(refreshPins&&typeof syncAllPinnedVisualsForZoom==='function'){
+    syncAllPinnedVisualsForZoom();
+  }
+}
+
+function updateTrailZoomBadgeAndExit(probes,viewerUpL,viewerRightL,now){
+  if(!trailZoomActive())return false;
+  const sub=trailZoomState.sub;
+  const tf=trailZoomState.tf;
+  const upL=viewerUpL||[0,0,1];
+  const rightL=viewerRightL||[1,0,0];
+  const lift=Math.min(0.24,sub.boundsRadiusM*tf.scale+0.068);
+  const bx=tf.targetL[0]+upL[0]*lift;
+  const by=tf.targetL[1]+upL[1]*lift;
+  const bz=tf.targetL[2]+upL[2]*lift;
+  trailZoomState.exitBadgePosL=[bx,by,bz];
+  zoomBadgeSprite.position.set(bx,by,bz);
+
+  // Mini X/Y/Z axis compass floats cleanly to the left of the badge and rotates with tf.quat.
+  const axOff=ZOOM_BADGE_W_M*0.58+0.018;
+  zoomAxesGroup.position.set(bx-rightL[0]*axOff,by-rightL[1]*axOff,bz-rightL[2]*axOff);
+  zoomAxesGroup.quaternion.set(tf.quat[0],tf.quat[1],tf.quat[2],tf.quat[3]);
+
+  // [1:1 XY] sits at canvas center x=380/640 (+0.094 * W); [× EXIT] sits at x=544/640 (+0.350 * W).
+  const p1x=bx+rightL[0]*(ZOOM_BADGE_W_M*0.094);
+  const p1y=by+rightL[1]*(ZOOM_BADGE_W_M*0.094);
+  const p1z=bz+rightL[2]*(ZOOM_BADGE_W_M*0.094);
+  trailZoomState.oneToOnePillPosL=[p1x,p1y,p1z];
+
+  const px=bx+rightL[0]*(ZOOM_BADGE_W_M*0.350);
+  const py=by+rightL[1]*(ZOOM_BADGE_W_M*0.350);
+  const pz=bz+rightL[2]*(ZOOM_BADGE_W_M*0.350);
+  trailZoomState.exitPillPosL=[px,py,pz];
+
+  let nearOneToOne=false;
+  let nearExit=false;
+  const pokeR=Math.min(0.028,TRAIL_ZOOM_DEFAULTS.exitPokeRadiusM);
+  if(!trailZoomState.returning&&probes&&probes.length){
+    let bestD1=Infinity,bestD2=Infinity;
+    for(const pr of probes){
+      const d1=Math.hypot(pr.pos[0]-p1x,pr.pos[1]-p1y,pr.pos[2]-p1z);
+      const d2=Math.hypot(pr.pos[0]-px,pr.pos[1]-py,pr.pos[2]-pz);
+      if(d1<bestD1)bestD1=d1;
+      if(d2<bestD2)bestD2=d2;
+    }
+    if(bestD1<pokeR&&bestD1<=bestD2){
+      nearOneToOne=true;
+    }else if(bestD2<pokeR){
+      nearExit=true;
+    }
+  }
+
+  let oneToOneProg=0;
+  if(nearOneToOne&&now>=trailZoomState.oneToOneCooldownUntil){
+    if(trailZoomState.oneToOneHoldSinceMs==null)trailZoomState.oneToOneHoldSinceMs=now;
+    oneToOneProg=Math.min(1,(now-trailZoomState.oneToOneHoldSinceMs)/260);
+    if(oneToOneProg>=1){
+      trailZoomState.oneToOneHoldSinceMs=null;
+      trailZoomState.oneToOneCooldownUntil=now+600;
+      const flatTf=flattenZoomTransformToXY1To1(tf);
+      applyTrailZoomTransform(flatTf,{refreshPins:true});
+      playModeTick('pin');
+      showHudToast('📐 1:1 · XY-EBENE','#38bdf8',1400);
+      trailZoomState.lastBadgeKey='';
+      drawTrailZoomBadge(flatTf.scale,0,true,0,false);
+      return true;
+    }
+  }else{
+    trailZoomState.oneToOneHoldSinceMs=null;
+  }
+
+  let exitProg=0;
+  if(nearExit){
+    if(trailZoomState.exitHoldSinceMs==null)trailZoomState.exitHoldSinceMs=now;
+    exitProg=Math.min(1,(now-trailZoomState.exitHoldSinceMs)/TRAIL_ZOOM_DEFAULTS.exitHoldMs);
+    if(exitProg>=1){
+      exitTrailZoom({immediate:false,now});
+      return true;
+    }
+  }else{
+    trailZoomState.exitHoldSinceMs=null;
+  }
+
+  const badgeKey=`${tf.scale.toFixed(1)}|${Math.round(oneToOneProg*20)}|${nearOneToOne?1:0}|${Math.round(exitProg*20)}|${nearExit?1:0}`;
+  if(badgeKey!==trailZoomState.lastBadgeKey){
+    trailZoomState.lastBadgeKey=badgeKey;
+    drawTrailZoomBadge(tf.scale,oneToOneProg,nearOneToOne,exitProg,nearExit);
+  }
+  return nearOneToOne||nearExit;
+}
+
+function enterTrailZoom(entry,wpA,wpB,{targetMidL=null}={}){
+  const sub=extractTrailSubsegment(entry,wpA,wpB);
+  if(!sub)return false;
+  trailZoomState.active=true;
+  trailZoomState.returning=false;
+  trailZoomState.returnFromTf=null;
+  trailZoomState.sub=sub;
+  trailZoomState.entry=entry;
+  const initTf=createFittedZoomTransform(sub,targetMidL);
+  // Gently lift short 1:1 subsegments ~11 cm above the original trail so both 3D grab handles
+  // are immediately reachable and visually separated from the table/original path.
+  if(initTf.scale>=0.99){
+    initTf.targetL[2]+=0.11;
+  }
+  trailZoomState.tf=initTf;
+  trailZoomState.exitHoldSinceMs=null;
+  trailZoomState.oneToOneHoldSinceMs=null;
+  trailZoomState.lastBadgeKey='';
+  trailZoomState.lastTubeScale=0;
+  trailZoomState.lastResampleScale=0;
+  trailZoomState.activeWaypoints=[];
+  zoomLaunchSprite.visible=false;
+  zoomLaunchPosL=null;
+  zoomLaunchHoldSinceMs=null;
+  zoomRoot.visible=true;
+  syncZoomSubsegmentGeometry({forceResample:true});
+  populateZoomRawDots();
+  applyTrailZoomTransform(trailZoomState.tf,{refreshPins:true});
+  lastMeasureTrailFocusKey='';
+  syncMeasurementTrailFocus({force:true});
+  playModeTick('pin');
+  const fitLabel=trailZoomState.tf.scale<0.95?`OVERVIEW 1:${(1/trailZoomState.tf.scale).toFixed(1)}`:'ZOOM';
+  showHudToast(`🔍 ${fitLabel} #${entry.tagId} · PINCH BOTH HANDLES TO SCALE & MOVE`,'#38bdf8',1900);
+  return true;
+}
+
+function finishTrailZoomExit(){
+  trailZoomState.active=false;
+  trailZoomState.returning=false;
+  trailZoomState.returnFromTf=null;
+  trailZoomState.sub=null;
+  trailZoomState.entry=null;
+  trailZoomState.tf=null;
+  trailZoomState.activeWaypoints=[];
+  trailZoomState.lastResampleScale=0;
+  trailZoomState.rawCount=0;
+  trailZoomState.exitHoldSinceMs=null;
+  trailZoomState.oneToOneHoldSinceMs=null;
+  trailZoomState.oneToOneCooldownUntil=0;
+  trailZoomState.exitBadgePosL=null;
+  trailZoomState.oneToOnePillPosL=null;
+  trailZoomState.exitPillPosL=null;
+  trailZoomState.handleAL=null;
+  trailZoomState.handleBL=null;
+  trailZoomState.lastBadgeKey='';
+  zoomRoot.visible=false;
+  zoomRawDots.visible=false;
+  zoomDotsMesh.count=0;
+  zoomOrigPinDots.count=0;
+  zoomPinTetherGeo.setDrawRange(0,0);
+  zoomOrigHoverGroup.visible=false;
+  zoomHoverTetherLine.visible=false;
+  if(zoomTrailTube)zoomTrailTube.clear();
+  measurePinchCtrl.reset();
+  releaseRailSlots(previewRailSlots);previewKey=null;
+  releaseRailSlots(dualHandRailSlots);dualHandRailKey=null;
+  if(typeof syncAllPinnedVisualsForZoom==='function')syncAllPinnedVisualsForZoom();
+  lastMeasureTrailFocusKey='';
+  syncMeasurementTrailFocus({force:true});
+}
+
+function exitTrailZoom({immediate=false,now=performance.now()}={}){
+  if(!trailZoomState.active)return;
+  if(immediate||!trailZoomState.tf||!trailZoomState.sub){
+    finishTrailZoomExit();
+    return;
+  }
+  trailZoomState.returning=true;
+  trailZoomState.returnStartMs=now;
+  trailZoomState.returnFromTf=cloneZoomTransform(trailZoomState.tf);
+  trailZoomState.exitHoldSinceMs=null;
+  playModeTick('unpin');
+  showHudToast('↺ RETURNED TO 1:1','#38bdf8',1200);
+}
+
+function stepTrailZoomReturn(now){
+  if(!trailZoomState.active||!trailZoomState.returning||!trailZoomState.returnFromTf||!trailZoomState.sub)return false;
+  const t=Math.min(1,(now-trailZoomState.returnStartMs)/TRAIL_ZOOM_DEFAULTS.returnAnimMs);
+  const ease=1-Math.pow(1-t,3);
+  const idTf=createIdentityZoomTransform(trailZoomState.sub.anchorL);
+  applyTrailZoomTransform(lerpZoomTransform(trailZoomState.returnFromTf,idTf,ease),{refreshPins:true});
+  if(t>=1){
+    finishTrailZoomExit();
+  }
+  return true;
+}
+
 const devDockGroup=new THREE.Group();
 devDockGroup.visible=false;
 devDockGroup.position.set(-0.092,0.080,0.036);
@@ -3406,17 +4428,37 @@ const devDockStem=new THREE.Mesh(
   new THREE.MeshBasicMaterial({color:0xa855f7,transparent:true,opacity:0.40,depthWrite:false}),
 );
 devDockStem.rotation.x=Math.PI/2;
-devDockStem.scale.set(0.0007,0.228,0.0007);
-devDockStem.position.set(0,0,0.078);
+devDockStem.scale.set(0.0007,0.52,0.0007);
+devDockStem.position.set(0,0,0.224);
 devDockGroup.add(devDockStem);
 let hoveredDevDock=false;
 let devActiveSliderId=null,devActiveSliderProbeId=null,devSliderCooldownUntil=0;
 
+const devGroupOpen=new Map();
+function cycleSmoothMode(){
+  const order=['avg','golay','euro','off'];
+  REC_SMOOTH_MODE=order[(order.indexOf(REC_SMOOTH_MODE)+1)%order.length];
+  playModeTick('scan');
+  showHudToast(`DEV · TRAIL FILTER: ${REC_SMOOTH_MODE.toUpperCase()}`,'#38bdf8',1500);
+  scheduleRederive();
+}
 const devDockSpecs=[
-  {id:'hand',kind:'toggle',y:0,z:0.000,label:'HAND',onText:'ON',offText:'OFF',onColor:'#4ade80',offColor:'#f59e0b',get:()=>devHandCouplingEnabled,onToggle:()=>setDevHandCoupling(!devHandCouplingEnabled)},
-  {id:'pred',kind:'toggle',y:0,z:0.056,label:'DISP PRED',onText:'ON',offText:'RAW',onColor:'#38bdf8',offColor:'#f43f5e',get:()=>devDisplayPredEnabled,onToggle:()=>setDevDisplayPred(!devDisplayPredEnabled)},
-  {id:'optLag',kind:'slider',y:0,z:0.122,label:'OPT LAG',min:0,max:120,step:2,unit:'ms',accent:'#38bdf8',get:()=>devOptLagMs,set:v=>{devOptLagMs=v;},dimmed:()=>!devDisplayPredEnabled},
-  {id:'handLag',kind:'slider',y:0,z:0.192,label:'HAND LAG',min:0,max:60,step:2,unit:'ms',accent:'#c084fc',get:()=>devHandLagMs,set:v=>{devHandLagMs=v;},dimmed:()=>!devHandCouplingEnabled},
+  {mode:'scan',isGroup:true,id:'grp:HAND TRACKING',kind:'toggle',y:0,z:0,label:'HAND TRACKING',onText:'▾',offText:'▸',onColor:'#c084fc',offColor:'#c084fc',get:()=>devGroupOpen.get('HAND TRACKING')!==false,onToggle:()=>devGroupOpen.set('HAND TRACKING',devGroupOpen.get('HAND TRACKING')===false)},
+  {mode:'scan',group:'HAND TRACKING',id:'hand',kind:'toggle',y:0,z:0.000,label:'HAND',onText:'ON',offText:'OFF',onColor:'#4ade80',offColor:'#f59e0b',get:()=>devHandCouplingEnabled,onToggle:()=>setDevHandCoupling(!devHandCouplingEnabled)},
+  {mode:'scan',group:'HAND TRACKING',id:'pred',kind:'toggle',y:0,z:0.056,label:'DISP PRED',onText:'ON',offText:'RAW',onColor:'#38bdf8',offColor:'#f43f5e',get:()=>devDisplayPredEnabled,onToggle:()=>setDevDisplayPred(!devDisplayPredEnabled)},
+  {mode:'scan',group:'HAND TRACKING',id:'optLag',kind:'slider',y:0,z:0.122,label:'OPT LAG',min:0,max:120,step:2,unit:'ms',accent:'#38bdf8',get:()=>devOptLagMs,set:v=>{devOptLagMs=v;},dimmed:()=>!devDisplayPredEnabled},
+  {mode:'scan',group:'HAND TRACKING',id:'handLag',kind:'slider',y:0,z:0.192,label:'HAND LAG',min:0,max:60,step:2,unit:'ms',accent:'#c084fc',get:()=>devHandLagMs,set:v=>{devHandLagMs=v;},dimmed:()=>!devHandCouplingEnabled},
+  {mode:'scan',group:'HAND TRACKING',id:'glow',kind:'toggle',y:0,z:0.250,label:'GLOW',onText:()=>HAND_GLOW_LEVELS[handGlowLevel],offText:'OFF',onColor:'#4ade80',offColor:'#94a3b8',get:()=>handGlowLevel>0,onToggle:()=>cycleHandGlow()},
+  {mode:'measure',isGroup:true,id:'grp:TRAIL',kind:'toggle',y:0,z:0,label:'TRAIL',onText:'▾',offText:'▸',onColor:'#fbbf24',offColor:'#fbbf24',get:()=>devGroupOpen.get('TRAIL')!==false,onToggle:()=>devGroupOpen.set('TRAIL',devGroupOpen.get('TRAIL')===false)},
+  {mode:'measure',group:'TRAIL',id:'recMm',kind:'slider',y:0,z:0.320,label:'TRAIL MM',min:2,max:50,step:1,unit:'mm',accent:'#fbbf24',get:()=>REC_SPACING_MM,set:v=>{REC_SPACING_MM=v;syncTrailCapLabel();scheduleRederive();}},
+  {mode:'measure',group:'TRAIL',id:'recWp',kind:'slider',y:0,z:0.430,label:'PICK PTS',min:10,max:150,step:5,unit:'mm',accent:'#34d399',get:()=>REC_WAYPOINT_MM,set:v=>{REC_WAYPOINT_MM=v;scheduleRederive();}},
+  {mode:'measure',group:'TRAIL',id:'rawPts',kind:'toggle',y:0,z:0.376,label:'RAW PTS',onText:'ON',offText:'OFF',onColor:'#f87171',offColor:'#94a3b8',get:()=>rawDotsEnabled,onToggle:()=>setRawDots(!rawDotsEnabled)},
+  {mode:'measure',group:'TRAIL',id:'lineAlpha',kind:'slider',y:0,z:0,label:'LINE',min:0,max:100,step:5,unit:'%',accent:'#fbbf24',get:()=>Math.round(trailLineAlpha*100),set:v=>setTrailLineAlpha(v/100)},
+  {mode:'measure',isGroup:true,id:'grp:SMOOTHING',kind:'toggle',y:0,z:0,label:'SMOOTHING',onText:'▾',offText:'▸',onColor:'#38bdf8',offColor:'#38bdf8',get:()=>devGroupOpen.get('SMOOTHING')!==false,onToggle:()=>devGroupOpen.set('SMOOTHING',devGroupOpen.get('SMOOTHING')===false)},
+  {mode:'measure',group:'SMOOTHING',id:'smMode',kind:'toggle',y:0,z:0,label:'FILTER',onText:()=>({avg:'AVG',golay:'GOLAY',euro:'EURO',off:'OFF'})[REC_SMOOTH_MODE],offText:'OFF',onColor:'#38bdf8',offColor:'#94a3b8',get:()=>REC_SMOOTH_MODE!=='off',onToggle:()=>cycleSmoothMode()},
+  {mode:'measure',group:'SMOOTHING',id:'smWin',kind:'slider',y:0,z:0,label:'WINDOW',min:1,max:21,step:2,unit:'pts',accent:'#38bdf8',get:()=>REC_SMOOTH_WINDOW,set:v=>{REC_SMOOTH_WINDOW=v;scheduleRederive();},valueText:v=>(REC_SMOOTH_MODE==='golay'&&v<5)?`${v}→5 pts`:`${v} pts`,dimmed:()=>REC_SMOOTH_MODE!=='avg'&&REC_SMOOTH_MODE!=='golay'},
+  {mode:'measure',group:'SMOOTHING',id:'smMin',kind:'slider',y:0,z:0,label:'EURO MIN',min:0.1,max:10,step:0.1,unit:'Hz',accent:'#a78bfa',get:()=>REC_EURO_MIN,set:v=>{REC_EURO_MIN=v;scheduleRederive();},valueText:v=>`${v.toFixed(1)} Hz`,dimmed:()=>REC_SMOOTH_MODE!=='euro'},
+  {mode:'measure',group:'SMOOTHING',id:'smBeta',kind:'slider',y:0,z:0,label:'EURO BETA',min:0,max:20,step:0.5,unit:'',accent:'#a78bfa',get:()=>REC_EURO_BETA,set:v=>{REC_EURO_BETA=v;scheduleRederive();},valueText:v=>v.toFixed(1),dimmed:()=>REC_SMOOTH_MODE!=='euro'},
 ];
 
 const devDockItems=devDockSpecs.map(spec=>{
@@ -3433,7 +4475,7 @@ const devDockItems=devDockSpecs.map(spec=>{
   return {
     spec,canvas,tex,sprite,
     trackHalfW:isSlider?0.048:0,
-    lastKey:'',
+    lastKey:'',visible:true,
     pokeSince:null,pokeConsumed:false,cooldownUntil:0,lastTickAt:0,
     bestDist:Infinity,bestU:0,bestProbeId:null,
   };
@@ -3441,7 +4483,8 @@ const devDockItems=devDockSpecs.map(spec=>{
 
 function drawDevToggle(item,hot,prog=0){
   const on=Boolean(item.spec.get());
-  const key=`${on?1:0}:${hot?1:0}:${Math.round(prog*20)}`;
+  const onTxt=typeof item.spec.onText==='function'?item.spec.onText():item.spec.onText;
+  const key=`${on?1:0}:${hot?1:0}:${Math.round(prog*20)}:${onTxt}`;
   if(key===item.lastKey)return;
   item.lastKey=key;
   const ctx=item.canvas.getContext('2d');
@@ -3465,7 +4508,7 @@ function drawDevToggle(item,hot,prog=0){
   ctx.font='bold 21px ui-monospace,monospace';
   ctx.textAlign='left';
   ctx.textBaseline='middle';
-  ctx.fillText(`${item.spec.label}: ${on?item.spec.onText:item.spec.offText}`,50,43,214);
+  ctx.fillText(`${item.spec.label}: ${on?onTxt:item.spec.offText}`,50,43,214);
   ctx.textBaseline='alphabetic';
   item.tex.needsUpdate=true;
 }
@@ -3492,7 +4535,7 @@ function drawDevSlider(item,hot,active){
   ctx.fillStyle=dim?'#64748b':((hot||active)?'#fef08a':accent);
   ctx.textAlign='right';
   const suffix=dim?(item.spec.id==='optLag'?' (RAW)':' (OFF)'):'';
-  ctx.fillText(`${val} ${unit}${suffix}`,300,33,128);
+  ctx.fillText(`${item.spec.valueText?item.spec.valueText(val):`${val} ${unit}`}${suffix}`,300,33,128);
   ctx.textAlign='left';
   const tx=24,ty=64,tw=272,th=12;
   ctx.fillStyle='rgba(51,65,85,0.85)';
@@ -3524,7 +4567,7 @@ function probeDevSlider(item,px,py,pz,gx,gy,gz,rx,ry,rz){
 function applyDevSliderValue(item,u,now){
   const {min,max,step}=item.spec;
   const raw=min+u*(max-min);
-  const val=Math.max(min,Math.min(max,Math.round(raw/step)*step));
+  const val=Math.max(min,Math.min(max,Math.round((min+Math.round((raw-min)/step)*step)*1e6)/1e6));
   if(val!==item.spec.get()){
     item.spec.set(val);
     if(now-item.lastTickAt>=90){
@@ -3532,6 +4575,27 @@ function applyDevSliderValue(item,u,now){
       playModeTick('pin');
     }
   }
+}
+
+let devLayoutKey='';
+function layoutDevDock(){
+  const mode=extraScanActive?'scan':'measure';
+  let key=mode;
+  for(const [k,v] of devGroupOpen)key+=`|${k}:${v}`;
+  if(key===devLayoutKey)return;
+  devLayoutKey=key;
+  let z=0,lastZ=0;
+  for(const item of devDockItems){
+    const sp=item.spec;
+    let vis=sp.mode===mode;
+    if(vis&&!sp.isGroup&&sp.group&&devGroupOpen.get(sp.group)===false)vis=false;
+    item.visible=vis;item.sprite.visible=vis;
+    item.pokeSince=null;item.pokeConsumed=false;
+    if(vis){item.sprite.position.z=z;lastZ=z;z+=sp.kind==='slider'?0.068:0.052;}
+  }
+  const len=lastZ+0.07;
+  devDockStem.scale.y=len;
+  devDockStem.position.z=(lastZ+0.03-0.036)/2;
 }
 
 function resetDevDockPoke(){
@@ -3555,6 +4619,8 @@ function updateDevDock(frameInputs,world,anPhase,asPhase,now){
     return;
   }
   devDockGroup.visible=true;
+  layoutDevDock();
+  const activeItems=devDockItems.filter(it=>it.visible);
   if(leaveConfirmState){
     hoveredDevDock=false;
     resetDevDockPoke();
@@ -3567,7 +4633,7 @@ function updateDevDock(frameInputs,world,anPhase,asPhase,now){
   const gx=devDockGroup.position.x,gy=devDockGroup.position.y,gz=devDockGroup.position.z;
 
   if(devActiveSliderId!=null){
-    const locked=devDockItems.find(it=>it.spec.id===devActiveSliderId);
+    const locked=activeItems.find(it=>it.spec.id===devActiveSliderId);
     let pr=null;
     if(locked&&devActiveSliderProbeId){
       for(const cand of probes){if(cand.probeId===devActiveSliderProbeId){pr=cand;break;}}
@@ -3579,7 +4645,7 @@ function updateDevDock(frameInputs,world,anPhase,asPhase,now){
         hoveredDevDock=true;
         recordProbeProximity(pr.probeId,perp);
         applyDevSliderValue(locked,u,now);
-        for(const item of devDockItems){
+        for(const item of activeItems){
           if(item===locked){
             item.sprite.scale.set(0.118,0.036,1);
             drawDevSlider(item,true,true);
@@ -3602,7 +4668,7 @@ function updateDevDock(frameInputs,world,anPhase,asPhase,now){
     devSliderCooldownUntil=now+400;
   }
 
-  for(const item of devDockItems){
+  for(const item of activeItems){
     item.bestDist=Infinity;
     item.bestU=0;
     item.bestProbeId=null;
@@ -3610,7 +4676,7 @@ function updateDevDock(frameInputs,world,anPhase,asPhase,now){
   for(const pr of probes){
     const px=pr.pos[0],py=pr.pos[1],pz=pr.pos[2];
     let probeMin=Infinity;
-    for(const item of devDockItems){
+    for(const item of activeItems){
       if(item.spec.kind==='slider'){
         probeDevSlider(item,px,py,pz,gx,gy,gz,rx,ry,rz);
         const perp=_devSliderHit[0];
@@ -3634,7 +4700,7 @@ function updateDevDock(frameInputs,world,anPhase,asPhase,now){
   }
 
   let closestItem=null,closestDist=Infinity;
-  for(const item of devDockItems){
+  for(const item of activeItems){
     const maxHover=item.spec.kind==='slider'?0.036:0.038;
     if(item.bestDist<maxHover&&item.bestDist<closestDist){
       closestDist=item.bestDist;
@@ -3643,7 +4709,7 @@ function updateDevDock(frameInputs,world,anPhase,asPhase,now){
   }
   hoveredDevDock=Boolean(closestItem);
 
-  for(const item of devDockItems){
+  for(const item of activeItems){
     const hot=closestItem===item;
     if(item.spec.kind==='slider'){
       const grab=hot&&now>=devSliderCooldownUntil&&item.bestDist<0.020;
@@ -3792,7 +4858,7 @@ function hideAllProbeCursors(){
 }
 
 // ---- Bilateral hand mode/REC-ALL sphere-joint tint in ONE shared InstancedMesh (0 extra draw calls). ----
-const LEFT_HAND_TINT_MEASURE=0x6fcf97,LEFT_HAND_TINT_SCAN=0x7dd3fc,LEFT_HAND_TINT_SCAN_REC=0xef4444;
+const LEFT_HAND_TINT_MEASURE=0x4ade80,LEFT_HAND_TINT_SCAN=0xfacc15,LEFT_HAND_TINT_SCAN_REC=0xfacc15; // left: yellow=SCAN, green=MEASURE (REC ALL is the right hand's colour)
 const RIGHT_HAND_TINT_IDLE=0x7dd3fc,RIGHT_HAND_TINT_REC_ALL=0xef4444;
 // Joint order of XRHand (WebXR spec): wrist, thumb(4), index(5), middle(5), ring(5), pinky(5) = 25.
 const HAND_TINT_CHAINS=[[0,1,2,3,4],[0,5,6,7,8,9],[0,10,11,12,13,14],[0,15,16,17,18,19],[0,20,21,22,23,24]];
@@ -3974,6 +5040,27 @@ function updateFingertipCursors(frameInputs,pose,{hideLeft=false,hideRight=false
       cur.dotMat.color.setHex(0x38bdf8);cur.dotMat.opacity=0.72;cur.dot.scale.setScalar(0.95);
       cur.ringMat.color.setHex(0xe0f2fe);cur.ringMat.opacity=0.48;cur.ring.scale.setScalar(1.05);
     }
+    if(inp.kind==='hand'){
+      const midProbeId=`${inp.probeId}:middle`;
+      const midState=classifyCursorProximity(probeProximity.get(midProbeId)??Infinity);
+      if(midState!=='idle'){
+        const midTip=inp.getMiddleTipWorld();
+        if(midTip){
+          activeIds.add(midProbeId);
+          const mcur=getOrCreateProbeCursor(midProbeId);
+          mcur.group.visible=true;
+          mcur.group.position.set(midTip[0],midTip[1],midTip[2]);
+          if(hasViewer)mcur.ring.quaternion.copy(_cursorViewerQuat);
+          if(midState==='hot'){
+            mcur.dotMat.color.setHex(0xfde047);mcur.dotMat.opacity=1.0;mcur.dot.scale.setScalar(1.22);
+            mcur.ringMat.color.setHex(0xfde047);mcur.ringMat.opacity=1.0;mcur.ring.scale.setScalar(0.88);
+          }else{
+            mcur.dotMat.color.setHex(0x38bdf8);mcur.dotMat.opacity=0.96;mcur.dot.scale.setScalar(1.08);
+            mcur.ringMat.color.setHex(0x38bdf8);mcur.ringMat.opacity=0.82;mcur.ring.scale.setScalar(1.0);
+          }
+        }
+      }
+    }
   }
   for(const [id,cur] of probeCursors.entries()){
     if(!activeIds.has(id))cur.group.visible=false;
@@ -3997,8 +5084,33 @@ const inspectLeaderRod=new THREE.Mesh(_rodGeo,inspectLeaderMat);
 inspectLeaderRod.renderOrder=10;
 inspectRoot.add(inspectLeaderRod);
 
-// Persistent pinned waypoints (max 6) + pairwise 3D distance measurement rails + live preview rails (all batched).
-const MAX_PINNED_POINTS=6;
+// Stage-1 Quiet Hover indicator: subtle glowing dot shown immediately while brushing past waypoints
+// before the full detail card & rods open after ~200 ms of steady dwelling.
+const quietHoverMat=new THREE.MeshBasicMaterial({color:0xfbbf24,transparent:true,opacity:0.82,depthTest:false,depthWrite:false});
+const quietHoverDot=new THREE.Mesh(_waypointDotGeo,quietHoverMat);
+quietHoverDot.scale.setScalar(0.0052);
+quietHoverDot.visible=false;
+quietHoverDot.renderOrder=12;
+root.add(quietHoverDot);
+
+// Pinch-free [📌 PIN] / [× UNPIN] poke orb mounted at the top-right corner of the hover detail card.
+const hoverPinOrbMat=new THREE.MeshBasicMaterial({color:0xe879f9,transparent:true,opacity:0.94,depthTest:false,depthWrite:false});
+const hoverPinOrb=new THREE.Mesh(_waypointDotGeo,hoverPinOrbMat);
+hoverPinOrb.scale.setScalar(0.0078);
+hoverPinOrb.visible=false;
+hoverPinOrb.renderOrder=14;
+inspectRoot.add(hoverPinOrb);
+
+const CALM_HOVER_DWELL_MS=500;
+const SCRUB_BRIDGE_GRACE_MS=280;
+const HOVER_PIN_POKE_MS=160;
+const HOVER_PIN_POKE_DIST_M=0.028;
+const HOVER_PIN_FREEZE_DIST_M=0.075;
+let calmHoverWpKey=null,calmHoverSinceMs=0,calmHoverDetailOpen=false,scrubSessionLastHitMs=0;
+let hoverPinOrbPosL=null,hoverPinOrbHot=false,hoverPinPokeSinceMs=0,hoverPinCooldownUntilMs=0;
+let frozenHoverWp=null,frozenHoverProbe=null,frozenHoverPassMeta=null;
+
+// Persistent pinned waypoints (max MAX_PINNED_POINTS) + pairwise 3D distance measurement rails + live preview rails (all batched).
 const pinnedPoints=new Map();
 let pinnedRailSlots=[];
 let previewRailSlots=[];
@@ -4123,7 +5235,7 @@ function getWaypointPassMeta(wp){
   };
 }
 
-function drawWaypointCard(canvas,tex,wp,probeKind,floorHeightMm,{alreadyPinned=false,passInfo=null}={}){
+function drawWaypointCard(canvas,tex,wp,probeKind,floorHeightMm,{alreadyPinned=false,passInfo=null,pinOrbHot=false,pinOrbProg=0}={}){
   const ctx=canvas.getContext('2d');
   ctx.clearRect(0,0,420,188);
   ctx.fillStyle=alreadyPinned?'rgba(16,16,32,0.86)':'rgba(8,14,24,0.84)';
@@ -4131,14 +5243,21 @@ function drawWaypointCard(canvas,tex,wp,probeKind,floorHeightMm,{alreadyPinned=f
   ctx.strokeStyle=alreadyPinned?'#e879f9':'#fbbf24';ctx.lineWidth=3;ctx.stroke();
   ctx.fillStyle=alreadyPinned?'#f0abfc':'#fbbf24';ctx.font='bold 19px ui-monospace,monospace';
   ctx.fillText(waypointTitle(wp),16,32);
-  ctx.fillStyle=alreadyPinned?'#f0abfc':'#94a3b8';
-  ctx.font='bold 13px system-ui,sans-serif';
-  ctx.textAlign='right';
-  const cue=alreadyPinned
-    ?(probeKind==='hand'?'PINCH TO UNPIN':'TRIGGER TO UNPIN')
-    :(probeKind==='hand'?'PINCH TO PIN':'TRIGGER TO PIN');
-  ctx.fillText(cue,404,31);
-  ctx.textAlign='left';
+
+  // Top-right passive pin status (Pin/Unpin lives in the Bouquet Menu right below the waypoint after 500 ms hover).
+  if(probeKind==='hand'){
+    ctx.fillStyle=alreadyPinned?'#f0abfc':'#94a3b8';
+    ctx.font='bold 13px system-ui,sans-serif';
+    ctx.textAlign='right';
+    ctx.fillText(alreadyPinned?'PINNED · HOLD FOR MENU':'HOLD 0.5s FOR MENU',404,31);
+    ctx.textAlign='left';
+  }else{
+    ctx.fillStyle=alreadyPinned?'#f0abfc':'#94a3b8';
+    ctx.font='bold 13px system-ui,sans-serif';
+    ctx.textAlign='right';
+    ctx.fillText(alreadyPinned?'TRIGGER TO UNPIN':'TRIGGER TO PIN',404,31);
+    ctx.textAlign='left';
+  }
 
   const sx=wp.xMm>=0?'+':'',sy=wp.yMm>=0?'+':'',sz=wp.zMm>=0?'+':'';
   ctx.font='bold 22px ui-monospace,monospace';
@@ -4310,13 +5429,17 @@ function releaseRailSlots(list){
 }
 
 function addRailSegment(slotList,wpA,wpB,preview=false,includeEndpoints=false){
-  const [ax,ay,az]=wpA.centerL,[bx,by,bz]=wpB.centerL;
-  const distMm=Math.hypot(bx-ax,by-ay,bz-az)*1000;
-  const dzMm=(bz-az)*1000;
+  const zoomOn=trailZoomActive();
+  if(zoomOn&&(!isWpInActiveZoom(wpA)||!isWpInActiveZoom(wpB)))return;
+  const [rax,ray,raz]=wpA.centerL,[rbx,rby,rbz]=wpB.centerL;
+  const distMm=Math.hypot(rbx-rax,rby-ray,rbz-raz)*1000;
+  const dzMm=(rbz-raz)*1000;
   const dtSec=(wpA.atMs!=null&&wpB.atMs!=null)?Math.abs(wpB.atMs-wpA.atMs)/1000:null;
   const spanInfo=computeSameTrailSpanInfo(wpA,wpB);
   const pathLenMm=spanInfo?spanInfo.pathLenMm:null;
   const reversalCount=spanInfo?spanInfo.reversalCount:0;
+  const [ax,ay,az]=zoomOn?displayPointL(wpA.centerL):wpA.centerL;
+  const [bx,by,bz]=zoomOn?displayPointL(wpB.centerL):wpB.centerL;
   const rodSlot=rodBatch.alloc();
   if(rodSlot>=0){
     rodBatch.setRod(rodSlot,ax,ay,az,bx,by,bz,preview?0.0011:0.0014);
@@ -4335,17 +5458,27 @@ function addRailSegment(slotList,wpA,wpB,preview=false,includeEndpoints=false){
     const hasPath=Number.isFinite(pathLenMm);
     const badgeW=hasPath?(preview?0.092:0.098):(preview?0.082:0.088);
     const badgeH=hasPath?(preview?0.035:0.037):(preview?0.026:0.029);
-    badgeMesh.setQuad(badgeSlot,[(ax+bx)/2,(ay+by)/2,(az+bz)/2+0.020],badgeW,badgeH,true);
+    const upL=lastViewerBasis?.viewerUpL||[0,0,1];
+    badgeMesh.setQuad(badgeSlot,[(ax+bx)/2+upL[0]*0.020,(ay+by)/2+upL[1]*0.020,(az+bz)/2+upL[2]*0.020],badgeW,badgeH,true);
   }
   slotList.push({rodSlot,nodeASlot,nodeBSlot,badgeSlot});
 }
 
 function recomputePinnedPillLayout(){
   if(pinnedPoints.size===0)return;
+  const zoomOn=trailZoomActive();
   const pillInputs=[];
   for(const pin of pinnedPoints.values()){
-    pillInputs.push({key:pin.key,centerL:pin.wp.centerL,edgeMm:pin.wp.edgeMm,isStatic:pin.wp.isStatic||pin.wp.isCurrent});
+    if(zoomOn&&!isWpInActiveZoom(pin.wp)){
+      if(pin.pillSlot>=0)badgeMesh.clearSlot(pin.pillSlot);
+      if(pin.leaderRodSlot>=0)overlayRodBatch.setPoint(pin.leaderRodSlot,0,0,-10,0);
+      if(pin.closeOrbSlot>=0)closeOrbBatch.setPoint(pin.closeOrbSlot,0,0,-10,0);
+      continue;
+    }
+    const dispCenter=zoomOn?displayPointL(pin.wp.centerL):pin.wp.centerL;
+    pillInputs.push({key:pin.key,centerL:dispCenter,edgeMm:pin.wp.edgeMm,isStatic:pin.wp.isStatic||pin.wp.isCurrent});
   }
+  if(pillInputs.length===0)return;
   const layouts=computePinPillPositions(pillInputs,lastViewerBasis||{});
   for(const pin of pinnedPoints.values()){
     const layout=layouts.get(pin.key);
@@ -4353,7 +5486,7 @@ function recomputePinnedPillLayout(){
     pin.pillPosL=layout.pillPos.slice();
     const [px,py,pz]=pin.pillPosL;
     if(pin.pillSlot>=0)badgeMesh.setQuad(pin.pillSlot,[px,py,pz],PIN_PILL_W_M,PIN_PILL_H_M,true);
-    const [cx,cy,cz]=pin.wp.centerL;
+    const [cx,cy,cz]=zoomOn?displayPointL(pin.wp.centerL):pin.wp.centerL;
     const ax=px-layout.screenUp[0]*(PIN_PILL_H_M*0.46);
     const ay=py-layout.screenUp[1]*(PIN_PILL_H_M*0.46);
     const az=pz-layout.screenUp[2]*(PIN_PILL_H_M*0.46);
@@ -4366,8 +5499,52 @@ function recomputePinnedPillLayout(){
   }
 }
 
+function syncAllPinnedVisualsForZoom(){
+  const zoomOn=trailZoomActive();
+  let origPinIdx=0;
+  for(const pin of pinnedPoints.values()){
+    const visible=!zoomOn||isWpInActiveZoom(pin.wp);
+    if(!visible){
+      if(pin.frameSlot>=0)overlayFrameBatch.setPoint(pin.frameSlot,0,0,-10,0);
+      if(pin.pinNodeSlot>=0)nodeBatch.setPoint(pin.pinNodeSlot,0,0,-10,0);
+      if(pin.zRodSlot>=0)rodBatch.setPoint(pin.zRodSlot,0,0,-10,0);
+      if(pin.zRingSlot>=0)zRingBatch.setPoint(pin.zRingSlot,0,0,-10,0);
+      continue;
+    }
+    const dispCenter=zoomOn?displayPointL(pin.wp.centerL):pin.wp.centerL;
+    const dispPose=zoomOn?displayPoseL(pin.wp.matrix):pin.wp.matrix;
+    const [cx,cy,cz]=dispCenter;
+    if(pin.frameSlot>=0)setTagFramePose(overlayFrameBatch,pin.frameSlot,dispPose,0,(pin.wp.edgeMm/20)*1.12);
+    if(pin.pinNodeSlot>=0)nodeBatch.setPoint(pin.pinNodeSlot,cx,cy,cz,1);
+    if(zoomOn){
+      // Hide table projection drop-rod/ring while floating freely in 3D zoom space.
+      if(pin.zRodSlot>=0)rodBatch.setPoint(pin.zRodSlot,0,0,-10,0);
+      if(pin.zRingSlot>=0)zRingBatch.setPoint(pin.zRingSlot,0,0,-10,0);
+      // Mirror this pin as a clear magenta dot on the real 1:1 original trail + gossamer tether thread.
+      if(origPinIdx<MAX_PINNED_POINTS){
+        const [rx,ry,rz]=pin.wp.centerL;
+        _tmpMat4.makeScale(0.0046,0.0046,0.0046).setPosition(rx,ry,rz);
+        zoomOrigPinDots.setMatrixAt(origPinIdx,_tmpMat4);
+        const o=origPinIdx*6;
+        zoomPinTetherPos[o]=cx;zoomPinTetherPos[o+1]=cy;zoomPinTetherPos[o+2]=cz;
+        zoomPinTetherPos[o+3]=rx;zoomPinTetherPos[o+4]=ry;zoomPinTetherPos[o+5]=rz;
+        origPinIdx++;
+      }
+    }else{
+      if(pin.zRodSlot>=0)rodBatch.setRod(pin.zRodSlot,cx,cy,cz,cx,cy,0,0.0010);
+      if(pin.zRingSlot>=0)zRingBatch.setPoint(pin.zRingSlot,cx,cy,0.0014,1);
+    }
+  }
+  zoomOrigPinDots.count=zoomOn?origPinIdx:0;
+  if(origPinIdx>0)zoomOrigPinDots.instanceMatrix.needsUpdate=true;
+  zoomPinTetherGeo.setDrawRange(0,zoomOn?origPinIdx*2:0);
+  if(zoomOn&&origPinIdx>0)zoomPinTetherGeo.attributes.position.needsUpdate=true;
+  rebuildPinnedRails();
+}
+
 function rebuildPinnedRails(){
   releaseRailSlots(pinnedRailSlots);
+  releaseRailSlots(previewRailSlots);
   const list=[...pinnedPoints.values()];
   for(let i=0;i<list.length;i++){
     for(let j=i+1;j<list.length;j++){
@@ -4422,7 +5599,10 @@ function pinWaypoint(wp,floorHeightMm){
     floorHeightMm,closeHot:false,pinnedAtMs:performance.now(),settled:false,
   });
   syncStaticTagBadges();
-  rebuildPinnedRails();
+  if(trailZoomActive()){
+    syncZoomSubsegmentGeometry({forceResample:true});
+    syncAllPinnedVisualsForZoom();
+  }else rebuildPinnedRails();
 }
 
 function unpinWaypoint(key){
@@ -4439,7 +5619,10 @@ function unpinWaypoint(key){
   if(hoveredClosePinKey===key)hoveredClosePinKey=null;
   if(closePokeKey===key){closePokeKey=null;closePokeSinceMs=0;}
   syncStaticTagBadges();
-  rebuildPinnedRails();
+  if(trailZoomActive()){
+    syncZoomSubsegmentGeometry({forceResample:true});
+    syncAllPinnedVisualsForZoom();
+  }else rebuildPinnedRails();
 }
 
 function syncPinnedWaypointPose(wp){
@@ -4516,10 +5699,18 @@ function clearHover2(){
 
 function hideWaypointInspector(){
   inspectRoot.visible=false;floorInspectGroup.visible=false;
+  quietHoverDot.visible=false;hoverPinOrb.visible=false;
+  pinchGripGroupL.visible=false;pinchGripGroupR.visible=false;
+  zoomOrigHoverGroup.visible=false;zoomHoverTetherLine.visible=false;
+  zoomLaunchSprite.visible=false;zoomLaunchPosL=null;zoomLaunchHoldSinceMs=null;
   releaseRailSlots(previewRailSlots);
   clearHover2();
   hoveredWaypointKey=null;hoveredWaypoint=null;hoveredFloorHeightMm=null;
   hoveredClosePinKey=null;closePokeKey=null;closePokeSinceMs=0;
+  calmHoverWpKey=null;calmHoverSinceMs=0;calmHoverDetailOpen=false;scrubSessionLastHitMs=0;
+  hoverPinOrbPosL=null;hoverPinOrbHot=false;hoverPinPokeSinceMs=0;
+  if(tagRingState.mode==='measure')hideTagRingMenu();
+  frozenHoverWp=null;frozenHoverProbe=null;frozenHoverPassMeta=null;
   previewKey=null;inspectVisible=false;
   hoverCardPosL=null;hoverCardForWpKey=null;
   inspectMat.opacity=1;inspectLeaderMat.opacity=0.72;
@@ -4566,7 +5757,8 @@ function collectFrameInputs(frame,world,pose){
   let probesLCache=null;
   if(session&&space){
     for(const src of session.inputSources){
-      if(!axPressed&&src?.gamepad?.buttons?.[4]?.pressed===true)axPressed=true;
+      // Controllers only: tracked hands expose the Quest OS menu pinch as gamepad button 4 and must never toggle the HUD / clear items.
+      if(!axPressed&&!src?.hand&&src?.gamepad?.buttons?.[4]?.pressed===true)axPressed=true;
       const handedness=src.handedness==='left'||src.handedness==='right'?src.handedness:null;
       let rayPoseLoaded=false,rayPoseVal=null;
       const getTargetRayPose=()=>{
@@ -4579,6 +5771,7 @@ function collectFrameInputs(frame,world,pose){
       if(src.hand){
         const jointCache=Object.create(null);
         let idxTipLoaded=false,idxTipVal=null;
+        let midTipLoaded=false,midTipVal=null;
         const getJoint=name=>{
           if(name in jointCache)return jointCache[name];
           const j=src.hand.get(name);
@@ -4597,9 +5790,32 @@ function collectFrameInputs(frame,world,pose){
           idxTipVal=projectIndexSelectorPos([p.x,p.y,p.z],refPos,INDEX_TIP_HOVER_OFFSET_M);
           return idxTipVal;
         };
+        const getMiddleTipWorld=()=>{
+          if(midTipLoaded)return midTipVal;
+          midTipLoaded=true;
+          const jp=getJoint('middle-finger-tip');
+          const prox=getJoint('middle-finger-phalanx-proximal');
+          if(!jp||!prox){midTipVal=null;return null;}
+          const p=jp.transform.position;
+          const tipPos=[p.x,p.y,p.z];
+          const proxPos=[prox.transform.position.x,prox.transform.position.y,prox.transform.position.z];
+          const inter=getJoint('middle-finger-phalanx-intermediate');
+          const interPos=inter?[inter.transform.position.x,inter.transform.position.y,inter.transform.position.z]:null;
+          const wrist=getJoint('wrist');
+          const wristPos=wrist?[wrist.transform.position.x,wrist.transform.position.y,wrist.transform.position.z]:null;
+          const thumb=getJoint('thumb-tip');
+          const thumbPos=thumb?[thumb.transform.position.x,thumb.transform.position.y,thumb.transform.position.z]:null;
+          if(!isFingerExtended({wrist:wristPos,proximal:proxPos,intermediate:interPos,tip:tipPos,thumbTip:thumbPos})){
+            midTipVal=null;return null;
+          }
+          const dp=getJoint('middle-finger-phalanx-distal')||inter;
+          const refPos=dp?[dp.transform.position.x,dp.transform.position.y,dp.transform.position.z]:null;
+          midTipVal=projectIndexSelectorPos(tipPos,refPos,INDEX_TIP_HOVER_OFFSET_M);
+          return midTipVal;
+        };
         const item={
           src,kind:'hand',handedness,probeId:`hand:${src.handedness||'unknown'}`,
-          hand:src.hand,getJoint,getIndexTipWorld,getTargetRayPose,
+          hand:src.hand,getJoint,getIndexTipWorld,getMiddleTipWorld,getTargetRayPose,
           fillJointMatrices:out=>{try{return Boolean(frame.fillPoses?.(src.hand.values(),space,out));}catch{return false;}},
           fillJointRadii:out=>{try{return Boolean(frame.fillJointRadii?.(src.hand.values(),out));}catch{return false;}},
           getCtrlPose:()=>null,getCtrlTipWorld:()=>null,
@@ -4629,7 +5845,7 @@ function collectFrameInputs(frame,world,pose){
         };
         inputs.push({
           src,kind:'ctrl',handedness,probeId:`ctrl:${src.handedness||'unknown'}`,
-          hand:null,getJoint:()=>null,getIndexTipWorld:()=>null,getTargetRayPose,
+          hand:null,getJoint:()=>null,getIndexTipWorld:()=>null,getMiddleTipWorld:()=>null,getTargetRayPose,
           getCtrlPose,getCtrlTipWorld,
         });
       }
@@ -4650,7 +5866,25 @@ function collectFrameInputs(frame,world,pose){
     }
     return probesLCache;
   };
-  return {frame,invWorld,viewerPosL,viewerRightL,viewerUpL,inputs,hands,axPressed,getProbesL};
+  let originPokeProbesLCache=null;
+  const getOriginPokeProbesL=()=>{
+    if(originPokeProbesLCache!==null)return originPokeProbesLCache;
+    const base=getProbesL();
+    if(!invWorld){originPokeProbesLCache=base;return originPokeProbesLCache;}
+    originPokeProbesLCache=base.slice();
+    for(const inp of inputs){
+      if(inp.kind!=='hand')continue;
+      const midW=inp.getMiddleTipWorld();
+      if(midW){
+        originPokeProbesLCache.push({
+          pos:worldPointToL(invWorld,midW[0],midW[1],midW[2]),
+          kind:inp.kind,handedness:inp.handedness,probeId:`${inp.probeId}:middle`,finger:'middle',src:inp.src,input:inp,
+        });
+      }
+    }
+    return originPokeProbesLCache;
+  };
+  return {frame,invWorld,viewerPosL,viewerRightL,viewerUpL,inputs,hands,axPressed,getProbesL,getOriginPokeProbesL};
 }
 
 function resetSpatialPortals(){
@@ -4778,7 +6012,7 @@ function updateLeaveConfirm(frameInputs,pose,now,world=null){
       leaveConfirmPokeZone=nextHover;
       leaveConfirmPokeSince=now;
     }else{
-      const dur=nextHover==='cancel'?LEAVE_CANCEL_POKE_MS:LEAVE_CONFIRM_POKE_MS;
+      const dur=nextHover==='cancel'?LEAVE_CANCEL_POKE_MS:(leaveConfirmState.mode==='exit'?900:LEAVE_CONFIRM_POKE_MS);
       pokeProg=Math.min(1,(now-leaveConfirmPokeSince)/dur);
       if(pokeProg>=1){
         const act=nextHover;
@@ -5112,8 +6346,16 @@ function updateWaypointInspector(frameInputs,world,pose,now){
     return;
   }
 
+  // Advance smooth return-to-1:1 animation if active.
+  if(trailZoomState.returning){
+    stepTrailZoomReturn(now);
+  }
+  const zoomOn=trailZoomActive();
+  const exitBadgeHot=zoomOn?updateTrailZoomBadgeAndExit(probes,upL,rightL,now):false;
+
   let nearCloseKey=null,nearCloseDist=Infinity,nearCloseProbe=null;
   for(const pin of pinnedPoints.values()){
+    if(zoomOn&&!isWpInActiveZoom(pin.wp))continue;
     const [rx,ry,rz]=pin.closePosL;
     for(const pr of probes){
       const d=Math.hypot(rx-pr.pos[0],ry-pr.pos[1],rz-pr.pos[2]);
@@ -5123,26 +6365,42 @@ function updateWaypointInspector(frameInputs,world,pose,now){
   }
 
   // Always evaluate point/tag candidates FIRST so pinned [×] close orbs never hijack closer targets.
-  const enterDist=0.048,exitDist=0.060;
-  const threshold=pinHoldSince!=null?0.11:(inspectVisible?exitDist:enterDist);
+  // Hover reach scales dynamically from the active waypoint spacing (always < 0.5x point distance)
+  // so the user can step cleanly from waypoint to waypoint without overlapping selection spheres.
+  const activePointSpacingM=zoomOn?TRAIL_ZOOM_DEFAULTS.targetDisplayWaypointSpacingM:(REC_WAYPOINT_MM*0.001);
+  const hoverRadii=computeMeasureHoverRadii(activePointSpacingM);
+  const enterDist=hoverRadii.enterDistM,exitDist=hoverRadii.exitDistM;
+  const threshold=inspectVisible?exitDist:enterDist;
   let best=null,bestDist=Infinity,bestCenterDist=Infinity,bestProbe=null,bestPassMeta=null;
   let bestDistForCloseProbe=Infinity;
   const closeProbeId=nearCloseProbe?.probeId??null;
   const candidates=[];
   const pinnedAnchorRefs=[];
+  const perHandBest={left:{wp:null,dist:Infinity},right:{wp:null,dist:Infinity}};
   const collectCandidate=(wp,pr,maxDist)=>{
-    const dx=pr.pos[0]-wp.centerL[0],dy=pr.pos[1]-wp.centerL[1],dz=pr.pos[2]-wp.centerL[2];
+    const dispCenter=zoomOn?displayPointL(wp.centerL):wp.centerL;
+    const dx=pr.pos[0]-dispCenter[0],dy=pr.pos[1]-dispCenter[1],dz=pr.pos[2]-dispCenter[2];
     const cutoff=0.16+wp.edgeMm*0.00072;
     if(dx*dx+dy*dy+dz*dz>cutoff*cutoff)return;
-    const m=tagSurfaceMetrics(wp.matrix,wp.edgeMm,pr.pos);
-    recordProbeProximity(pr.probeId,m.surfaceDist);
-    if(closeProbeId&&pr.probeId===closeProbeId&&m.surfaceDist<bestDistForCloseProbe)bestDistForCloseProbe=m.surfaceDist;
-    if(m.surfaceDist>=maxDist||m.surfaceDist>threshold)return;
+    const dispMat=zoomOn?displayPoseL(wp.matrix):wp.matrix;
+    const m=tagSurfaceMetrics(dispMat,wp.edgeMm,pr.pos);
+    // Trail waypoints are spaced center-to-center (REC_WAYPOINT_MM / zoom display spacing), so use
+    // true centerDist for trail waypoints instead of subtracting the 20 mm tag square half-width.
+    const pickDist=wp.isTrailPoint?m.centerDist:m.surfaceDist;
+    recordProbeProximity(pr.probeId,pickDist);
+    if(pr.kind==='hand'&&(pr.handedness==='left'||pr.handedness==='right')&&pickDist<=exitDist){
+      if(pickDist<perHandBest[pr.handedness].dist){
+        perHandBest[pr.handedness].dist=pickDist;
+        perHandBest[pr.handedness].wp=wp;
+      }
+    }
+    if(closeProbeId&&pr.probeId===closeProbeId&&pickDist<bestDistForCloseProbe)bestDistForCloseProbe=pickDist;
+    if(pickDist>=maxDist||pickDist>threshold)return;
     const pm=wp.isTrailPoint?getWaypointPassMeta(wp):null;
     candidates.push({
       wp,
       probe:pr,
-      surfaceDist:m.surfaceDist,
+      surfaceDist:pickDist,
       centerDist:m.centerDist,
       strandKey:pm?pm.strandKey:null,
       lineIdx:pm?pm.lineIdx:null,
@@ -5152,13 +6410,11 @@ function updateWaypointInspector(frameInputs,world,pose,now){
     });
   };
 
-  if(pinHoldWp&&pinHoldSince!=null){
-    for(const pr of probes){
-      if(!isPinchHandEligible({kind:pr.kind,handedness:pr.handedness,pinHoldHand,leftPalmFacingViewer,leftMenuOpen:leftMenuOpenNow}))continue;
-      collectCandidate(pinHoldWp,pr,0.11);
+  if(zoomOn){
+    for(const wp of trailZoomState.activeWaypoints){
+      for(const pr of probes)collectCandidate(wp,pr,Infinity);
     }
-  }
-  if(candidates.length===0){
+  }else{
     for(const entry of movableTools.values()){
       if(entry.currentPose){
         for(const pr of probes)collectCandidate(entry.currentPose,pr,Infinity);
@@ -5206,6 +6462,231 @@ function updateWaypointInspector(frameInputs,world,pose,now){
     }
   }
 
+  // --- Coordinated Bimanual Subsegment Zoom + Debounced 1-Hand Pinch-on-Release Pinning ---
+  const invWorld=frameInputs.invWorld;
+  const floorPoseForPin=floorSpace?frameInputs.frame.getPose?.(floorSpace,space):null;
+  const floorYForPin=floorPoseForPin?floorPoseForPin.transform.position.y:null;
+  const findNearestWpToPoint=(ptL,maxDistM)=>{
+    let bestWp=null,bestD=maxDistM;
+    const testWp=(wp)=>{
+      if(!wp)return;
+      const c=zoomOn?displayPointL(wp.centerL):wp.centerL;
+      const d=Math.hypot(ptL[0]-c[0],ptL[1]-c[1],ptL[2]-c[2]);
+      if(d<bestD){bestD=d;bestWp=wp;}
+    };
+    if(zoomOn){
+      for(const wp of trailZoomState.activeWaypoints)testWp(wp);
+    }else{
+      for(const entry of movableTools.values()){
+        if(entry.currentPose)testWp(entry.currentPose);
+        for(const wp of entry.waypoints)testWp(wp);
+      }
+      for(const extra of placedExtras.values())if(extra.wp)testWp(extra.wp);
+      for(const vis of perimeterTagVisuals.values()){
+        if(vis.visible&&vis.wp)testWp(vis.wp);
+      }
+    }
+    return bestWp;
+  };
+  const prevGrabActive=measurePinchCtrl.getState().grabMode==='two-hand';
+  const buildPinchHandInput=(side)=>{
+    const inp=frameInputs.hands?.[side]||null;
+    if(!inp||!inp.hand||!invWorld)return null;
+    const eligible=isPinchHandEligible({
+      kind:'hand',
+      handedness:side,
+      // Never abort an active 2-hand grab when tilting/rolling hands forward turns the palm toward the viewer.
+      pinHoldHand:prevGrabActive?side:null,
+      leftPalmFacingViewer,
+      leftMenuOpen:leftMenuOpenNow,
+    });
+    const jt=inp.getJoint('thumb-tip');
+    const ji=inp.getJoint('index-finger-tip');
+    if(!jt||!ji)return {eligible:false,pinchDistM:Infinity,pinchPosL:null,handUpL:null,handQuatL:null,hoveredWp:perHandBest[side].wp,nearZoomSegment:false};
+    const pDist=Math.hypot(
+      jt.transform.position.x-ji.transform.position.x,
+      jt.transform.position.y-ji.transform.position.y,
+      jt.transform.position.z-ji.transform.position.z,
+    );
+    const mx=(jt.transform.position.x+ji.transform.position.x)*0.5;
+    const my=(jt.transform.position.y+ji.transform.position.y)*0.5;
+    const mz=(jt.transform.position.z+ji.transform.position.z)*0.5;
+    const pinchPosL=worldPointToL(invWorld,mx,my,mz);
+    let handUpL=null,handQuatL=null;
+    const jw=inp.getJoint('wrist');
+    if(jw?.transform?.matrix){
+      const wm=jw.transform.matrix;
+      handUpL=worldVecToL(invWorld,wm[4],wm[5],wm[6]);
+      const wristInL=product(invWorld,wm);
+      handQuatL=quatNormalize(matToQuat(wristInL));
+    }
+    // Prefer the actively hovered waypoint for this hand; if the index finger curled away while pinching,
+    // fall back to the nearest waypoint within 7.5 cm of the thumb-index pinch midpoint.
+    let resolvedWp=(bestProbe?.kind==='hand'&&bestProbe.handedness===side&&best)?best:perHandBest[side].wp;
+    if(!resolvedWp&&pDist<TRAIL_ZOOM_DEFAULTS.pinchExitM){
+      resolvedWp=findNearestWpToPoint(pinchPosL,0.075);
+    }
+    let nearHandle=false;
+    let nearHandleIdx=-1;
+    if(zoomOn&&trailZoomState.handleAL&&trailZoomState.handleBL){
+      const hA=trailZoomState.handleAL,hB=trailZoomState.handleBL;
+      const dA=Math.hypot(pinchPosL[0]-hA[0],pinchPosL[1]-hA[1],pinchPosL[2]-hA[2]);
+      const dB=Math.hypot(pinchPosL[0]-hB[0],pinchPosL[1]-hB[1],pinchPosL[2]-hB[2]);
+      const rH=TRAIL_ZOOM_DEFAULTS.handleGrabRadiusM;
+      if(dA<=rH&&dA<=dB){nearHandle=true;nearHandleIdx=0;}
+      else if(dB<=rH){nearHandle=true;nearHandleIdx=1;}
+    }
+    return {
+      eligible:eligible&&!exitBadgeHot&&!trailZoomState.returning,
+      pinchDistM:pDist,
+      pinchPosL,
+      pinchWorldPos:[mx,my,mz],
+      handUpL,
+      handQuatL,
+      hoveredWp:resolvedWp,
+      nearHandle,
+      nearHandleIdx,
+      nearZoomSegment:nearHandle,
+    };
+  };
+  // Detect if 2+ pins currently sit on a single trail strand -> show explicit [🔍 ZOOM] launch pill.
+  let pinnedStrandSpan=null;
+  if(!zoomOn&&pinnedPoints.size>=2){
+    const byStrand=new Map();
+    for(const pin of pinnedPoints.values()){
+      const wp=pin.wp;
+      if(!wp?.isTrailPoint||!(wp.segmentIndex>=1))continue;
+      const sk=`${wp.tagId}:${wp.segmentIndex}`;
+      let arr=byStrand.get(sk);
+      if(!arr){arr=[];byStrand.set(sk,arr);}
+      arr.push(wp);
+    }
+    for(const [sk,arr] of byStrand.entries()){
+      if(arr.length>=2){
+        arr.sort((a,b)=>(a.lineSeq??0)-(b.lineSeq??0));
+        pinnedStrandSpan={strandKey:sk,wpA:arr[0],wpB:arr[arr.length-1]};
+        break;
+      }
+    }
+  }
+
+  // Explicit floating [🔍 ZOOM] launch pill whenever 2+ pins define a strand span outside zoom mode.
+  let zoomLaunchHot=false;
+  if(!zoomOn&&pinnedStrandSpan&&now>=zoomLaunchCooldownUntil){
+    const a=pinnedStrandSpan.wpA.centerL,b=pinnedStrandSpan.wpB.centerL;
+    const spanDist=Math.hypot(b[0]-a[0],b[1]-a[1],b[2]-a[2]);
+    // For compact spans (< 1.2 m) place above the midpoint; for multi-meter spans (e.g. 4 m) place above the closer pin.
+    let anchorPos;
+    if(spanDist<1.2||!viewerPosL){
+      anchorPos=[(a[0]+b[0])*0.5,(a[1]+b[1])*0.5,(a[2]+b[2])*0.5];
+    }else{
+      const dA=Math.hypot(a[0]-viewerPosL[0],a[1]-viewerPosL[1],a[2]-viewerPosL[2]);
+      const dB=Math.hypot(b[0]-viewerPosL[0],b[1]-viewerPosL[1],b[2]-viewerPosL[2]);
+      anchorPos=dA<=dB?a:b;
+    }
+    const lx=anchorPos[0]+upL[0]*0.095,ly=anchorPos[1]+upL[1]*0.095,lz=anchorPos[2]+upL[2]*0.095;
+    zoomLaunchPosL=[lx,ly,lz];
+    zoomLaunchSprite.visible=true;
+    zoomLaunchSprite.position.set(lx,ly,lz);
+    let minD=Infinity,hitProbe=null;
+    for(const pr of probes){
+      const d=Math.hypot(pr.pos[0]-lx,pr.pos[1]-ly,pr.pos[2]-lz);
+      recordProbeProximity(pr.probeId,d);
+      if(d<minD){minD=d;hitProbe=pr;}
+    }
+    zoomLaunchHot=minD<0.036;
+    let prog=0;
+    if(zoomLaunchHot){
+      if(zoomLaunchHoldSinceMs==null)zoomLaunchHoldSinceMs=now;
+      prog=Math.min(1,(now-zoomLaunchHoldSinceMs)/260);
+      if(prog>=1){
+        zoomLaunchHoldSinceMs=null;
+        zoomLaunchCooldownUntil=now+700;
+        const entry=movableTools.get(pinnedStrandSpan.wpA.tagId);
+        // For multi-meter spans, fit right in front of the poking hand/viewer.
+        const targetMid=hitProbe?[hitProbe.pos[0],hitProbe.pos[1],hitProbe.pos[2]]:anchorPos;
+        if(entry&&enterTrailZoom(entry,pinnedStrandSpan.wpA,pinnedStrandSpan.wpB,{targetMidL:targetMid})){
+          hoveredWaypointKey=null;hoveredWaypoint2Key=null;
+          releaseRailSlots(dualHandRailSlots);dualHandRailKey=null;
+          releaseRailSlots(previewRailSlots);previewKey=null;
+          return;
+        }
+      }
+    }else{
+      zoomLaunchHoldSinceMs=null;
+    }
+    const lk=`${Math.round(prog*20)}|${zoomLaunchHot?1:0}`;
+    if(lk!==zoomLaunchLastKey){zoomLaunchLastKey=lk;drawZoomLaunchPill(prog,zoomLaunchHot);}
+  }else{
+    zoomLaunchSprite.visible=false;
+    zoomLaunchPosL=null;
+    zoomLaunchHoldSinceMs=null;
+  }
+
+  const handInputLeft=buildPinchHandInput('left');
+  const handInputRight=buildPinchHandInput('right');
+  const pinchEvents=measurePinchCtrl.update({
+    nowMs:now,
+    zoomActive:trailZoomActive(),
+    currentTransform:trailZoomState.tf,
+    handInputs:{left:handInputLeft,right:handInputRight},
+  });
+  for(const ev of pinchEvents){
+    if(ev.type==='zoom-update'&&ev.transform){
+      const dampedTf=dampZoomTransform(trailZoomState.tf,ev.transform,dt);
+      applyTrailZoomTransform(dampedTf,{refreshPins:true});
+      hoveredWaypointKey=null;
+      hoveredWaypoint2Key=null;
+      releaseRailSlots(dualHandRailSlots);dualHandRailKey=null;
+      releaseRailSlots(previewRailSlots);previewKey=null;
+    }
+  }
+  const pinchCtrlState=measurePinchCtrl.getState();
+  const activelyGrabbingZoom=pinchCtrlState.grabMode!=='none';
+  const confirmingTwoHand=Boolean(pinchCtrlState.twoHandConfirming);
+  const confirmProg=pinchCtrlState.twoHandConfirmProgress||0;
+
+  // Keep the two visible 3D Grab Handles billboarded and dynamically colored:
+  // Cyan = ready to pinch, Amber = hand touching / confirming, Bright Green = locked in 2-hand move/scale.
+  if(zoomOn&&trailZoomState.handleAL&&trailZoomState.handleBL){
+    if(viewerPosL){
+      zoomHandleGroupA.lookAt(viewerPosL[0],viewerPosL[1],viewerPosL[2]);
+      zoomHandleGroupB.lookAt(viewerPosL[0],viewerPosL[1],viewerPosL[2]);
+    }
+    const hotA=Boolean(handInputLeft?.nearHandleIdx===0||handInputRight?.nearHandleIdx===0);
+    const hotB=Boolean(handInputLeft?.nearHandleIdx===1||handInputRight?.nearHandleIdx===1);
+    const colA=activelyGrabbingZoom?0x4ade80:(confirmingTwoHand||hotA?0xfacc15:0x38bdf8);
+    const colB=activelyGrabbingZoom?0x4ade80:(confirmingTwoHand||hotB?0xfacc15:0x38bdf8);
+    zoomHandleCoreMatA.color.setHex(colA);zoomHandleRingMatA.color.setHex(activelyGrabbingZoom?0xbbf7d0:0xe0f2fe);
+    zoomHandleCoreMatB.color.setHex(colB);zoomHandleRingMatB.color.setHex(activelyGrabbingZoom?0xbbf7d0:0xe0f2fe);
+    const sA=activelyGrabbingZoom?1.22:(hotA?1.14:1.0);
+    const sB=activelyGrabbingZoom?1.22:(hotB?1.14:1.0);
+    zoomHandleGroupA.scale.setScalar(sA);
+    zoomHandleGroupB.scale.setScalar(sB);
+  }
+
+  // Visual pinch-grip confirmation rings at left/right fingertips:
+  // Cyan = 1 hand gripping & waiting for 2nd hand;
+  // Amber/Yellow (expanding) = both hands pinching, brief confirm-hold in progress;
+  // Bright Green = both hands locked in 2-hand zoom/move.
+  const updateGripMarker=(group,ringMat,dotMat,inp,pinching,ready)=>{
+    const show=Boolean(inp?.pinchPosL&&pinching&&(ready||activelyGrabbingZoom||confirmingTwoHand));
+    group.visible=show;
+    if(!show)return;
+    const [gx,gy,gz]=inp.pinchPosL;
+    group.position.set(gx,gy,gz);
+    if(viewerPosL){
+      group.lookAt(viewerPosL[0],viewerPosL[1],viewerPosL[2]);
+    }
+    const colHex=activelyGrabbingZoom?0x4ade80:(confirmingTwoHand?0xfacc15:0x38bdf8);
+    ringMat.color.setHex(colHex);
+    dotMat.color.setHex(colHex);
+    const s=activelyGrabbingZoom?1.24:(confirmingTwoHand?(1.0+0.24*confirmProg):1.0);
+    group.scale.setScalar(s);
+  };
+  updateGripMarker(pinchGripGroupL,pinchGripMatL,pinchGripDotMatL,handInputLeft,pinchCtrlState.leftPinching,pinchCtrlState.leftGripReady);
+  updateGripMarker(pinchGripGroupR,pinchGripMatR,pinchGripDotMatR,handInputRight,pinchCtrlState.rightPinching,pinchCtrlState.rightGripReady);
+
   hoveredClosePinKey=(nearCloseDist<0.028&&nearCloseDist<bestDistForCloseProbe)?nearCloseKey:null;
   for(const pin of pinnedPoints.values()){
     const hot=pin.key===hoveredClosePinKey;
@@ -5229,9 +6710,16 @@ function updateWaypointInspector(frameInputs,world,pose,now){
 
   const clearHover=()=>{
     inspectRoot.visible=false;floorInspectGroup.visible=false;
-    if(previewKey!==null){releaseRailSlots(previewRailSlots);previewKey=null;}
+    quietHoverDot.visible=false;hoverPinOrb.visible=false;
+    zoomOrigHoverGroup.visible=false;zoomHoverTetherLine.visible=false;
+    if(tagRingState.mode==='measure')hideTagRingMenu();
+    if(previewRailSlots.length>0||previewKey!==null){releaseRailSlots(previewRailSlots);previewKey=null;}
+    if(dualHandRailSlots.length>0||dualHandRailKey!==null){releaseRailSlots(dualHandRailSlots);dualHandRailKey=null;}
     clearHover2();
     hoveredWaypoint=null;hoveredWaypointKey=null;hoveredFloorHeightMm=null;inspectVisible=false;
+    calmHoverWpKey=null;calmHoverSinceMs=0;calmHoverDetailOpen=false;scrubSessionLastHitMs=0;
+    hoverPinOrbPosL=null;hoverPinOrbHot=false;hoverPinPokeSinceMs=0;
+    frozenHoverWp=null;frozenHoverProbe=null;frozenHoverPassMeta=null;
     hoverCardPosL=null;hoverCardForWpKey=null;
     inspectMat.opacity=1;inspectLeaderMat.opacity=0.72;
     resetPinHold();
@@ -5239,34 +6727,148 @@ function updateWaypointInspector(frameInputs,world,pose,now){
     renderPinFlash(now);
   };
 
-  if(!probes.length){
+  if(!probes.length||activelyGrabbingZoom||exitBadgeHot||zoomLaunchHot||trailZoomState.returning){
     clearHover();
     return;
   }
+
+  // Keep the active MEASURE waypoint frozen ONLY while the active hand stays near the open Bouquet Menu
+  // or within the dynamic <0.5x point-spacing radius of the active waypoint. If the finger slides along
+  // the trail onto a neighboring waypoint (outside the menu circle), release immediately so the neighbor can be selected.
+  const MEASURE_MENU_KEEP_MENU_DIST_M=hoverRadii.menuKeepMenuDistM;
+  const MEASURE_MENU_KEEP_TAG_DIST_M=hoverRadii.menuKeepTagDistM;
+  let freezeForMeasureMenu=false;
+  if(tagRingState.open&&tagRingState.mode==='measure'&&frozenHoverWp&&tagRingState.anchorPosL){
+    const tc=tagRingState.anchorPosL;
+    let minMenuD=Infinity,minTagD=Infinity,nearPr=null;
+    const mc=hoverPinOrbPosL||tc;
+    const activeProbeId=frozenHoverProbe?.probeId||null;
+    for(const pr of probes){
+      if(pr.kind!=='hand')continue;
+      const dm=Math.hypot(mc[0]-pr.pos[0],mc[1]-pr.pos[1],mc[2]-pr.pos[2]);
+      const dt=Math.hypot(tc[0]-pr.pos[0],tc[1]-pr.pos[1],tc[2]-pr.pos[2]);
+      // Ignore an uninvolved resting other hand unless it actively enters the tight menu ring itself.
+      if(activeProbeId&&pr.probeId!==activeProbeId&&dm>0.070)continue;
+      if(dm<minMenuD){minMenuD=dm;nearPr=pr;}
+      if(dt<minTagD)minTagD=dt;
+    }
+    const switchedToNeighbor=Boolean(
+      best&&bestDist<=enterDist&&waypointIdKey(best)!==tagRingState.tagId&&minMenuD>hoverRadii.menuActiveZoneDistM
+    );
+    if(!switchedToNeighbor&&(minMenuD<=MEASURE_MENU_KEEP_MENU_DIST_M||minTagD<=MEASURE_MENU_KEEP_TAG_DIST_M)){
+      freezeForMeasureMenu=true;
+      best=frozenHoverWp;
+      bestDist=0;
+      bestProbe=nearPr||frozenHoverProbe||probes[0];
+      bestPassMeta=frozenHoverPassMeta;
+    }else{
+      hideTagRingMenu();
+      hoverPinOrbPosL=null;
+    }
+  }
+  const freezeForPinOrb=freezeForMeasureMenu;
 
   const hasTagHover=Boolean(best&&bestDist<=threshold);
-  const closeBlocksActiveHover=Boolean(hoveredClosePinKey&&(!hasTagHover||bestProbe?.probeId===nearCloseProbe?.probeId));
+  const closeBlocksActiveHover=Boolean(!freezeForPinOrb&&hoveredClosePinKey&&(!hasTagHover||bestProbe?.probeId===nearCloseProbe?.probeId));
 
   if(!best||bestDist>threshold||closeBlocksActiveHover){
+    // Warm-scrubbing bridge: while gliding between neighboring waypoints (< 280 ms gap),
+    // keep the open info card steady instead of flickering out and requiring a fresh 500 ms dwell.
+    if(!closeBlocksActiveHover&&calmHoverDetailOpen&&scrubSessionLastHitMs>0&&(now-scrubSessionLastHitMs)<=SCRUB_BRIDGE_GRACE_MS){
+      if(tagRingState.open&&tagRingState.mode==='measure'){
+        hideTagRingMenu();
+        hoverPinOrbPosL=null;
+      }
+      renderPinFlash(now);
+      return;
+    }
     clearHover();
     return;
   }
+
+  const wpKey=waypointIdKey(best);
+
+  // Release reopen-lock once the user moves to another waypoint or pulls away.
+  if(tagRingState.reopenLockedTagId!=null&&tagRingState.reopenLockedTagId!==wpKey){
+    tagRingState.reopenLockedTagId=null;
+  }
+
+  // Calm Hover + Warm Scrubbing in MEASURE mode:
+  // - Cold entry (< 500 ms): quiet glowing dot only — zero card flicker when brushing past.
+  // - Warm scrubbing (already had card open within 280 ms): immediately glide the card onto the next waypoint
+  //   with zero latency, while the Bouquet Menu still waits 500 ms of stillness on the new waypoint.
+  if(calmHoverWpKey!==wpKey){
+    const warmScrub=scrubSessionLastHitMs>0&&(now-scrubSessionLastHitMs)<=SCRUB_BRIDGE_GRACE_MS;
+    calmHoverWpKey=wpKey;
+    calmHoverSinceMs=now;
+    calmHoverDetailOpen=warmScrub;
+    hoverPinPokeSinceMs=0;
+    hoverPinOrbHot=false;
+    if(tagRingState.open&&tagRingState.mode==='measure'&&tagRingState.tagId!==wpKey){
+      hideTagRingMenu();
+      hoverPinOrbPosL=null;
+    }
+  }else if(!calmHoverDetailOpen&&(now-calmHoverSinceMs)>=CALM_HOVER_DWELL_MS){
+    calmHoverDetailOpen=true;
+  }
+
+  const [cx,cy,cz]=best.centerL;
+  const [dcx,dcy,dcz]=zoomOn?displayPointL(best.centerL):best.centerL;
+
+  // When hovering a point inside the zoomed subsegment, mirror the live finger position
+  // onto the real 1:1 original trail with a subtle gossamer thread so the user always sees
+  // exactly where on the original path they are pointing.
+  if(zoomOn&&isWpInActiveZoom(best)){
+    const hoverHex=pinnedPoints.has(wpKey)?0xe879f9:0xfbbf24;
+    zoomOrigHoverDotMat.color.setHex(hoverHex);
+    zoomOrigHoverRingMat.color.setHex(hoverHex);
+    zoomHoverTetherMat.color.setHex(hoverHex);
+    zoomOrigHoverGroup.visible=true;
+    zoomOrigHoverGroup.position.set(cx,cy,cz);
+    if(viewerPosL){
+      zoomOrigHoverGroup.lookAt(viewerPosL[0],viewerPosL[1],viewerPosL[2]);
+    }
+    zoomHoverTetherPos[0]=dcx;zoomHoverTetherPos[1]=dcy;zoomHoverTetherPos[2]=dcz;
+    zoomHoverTetherPos[3]=cx;zoomHoverTetherPos[4]=cy;zoomHoverTetherPos[5]=cz;
+    zoomHoverTetherGeo.attributes.position.needsUpdate=true;
+    zoomHoverTetherLine.visible=true;
+  }else{
+    zoomOrigHoverGroup.visible=false;
+    zoomHoverTetherLine.visible=false;
+  }
+
+  if(!calmHoverDetailOpen&&!freezeForPinOrb){
+    inspectRoot.visible=false;floorInspectGroup.visible=false;hoverPinOrb.visible=false;
+    if(tagRingState.open&&tagRingState.mode==='measure')hideTagRingMenu();
+    if(previewKey!==null){releaseRailSlots(previewRailSlots);previewKey=null;}
+    clearHover2();
+    inspectVisible=true;
+    hoveredWaypoint=best;
+    quietHoverDot.visible=true;
+    quietHoverDot.position.set(dcx,dcy,dcz);
+    quietHoverMat.color.setHex(pinnedPoints.has(wpKey)?0xe879f9:0xfbbf24);
+    renderPinFlash(now);
+    return;
+  }
+
+  quietHoverDot.visible=false;
+  hoverPinOrb.visible=false;
+  scrubSessionLastHitMs=now;
   inspectVisible=true;inspectRoot.visible=true;hoveredWaypoint=best;
+  frozenHoverWp=best;frozenHoverProbe=bestProbe;frozenHoverPassMeta=bestPassMeta;
   syncStaticTagBadges();
 
   // Query real Quest floor Y coordinate in current 'local' reference space via secondary 'local-floor' space.
-  const floorPose=floorSpace?frameInputs.frame.getPose?.(floorSpace,space):null;
-  const floorY=floorPose?floorPose.transform.position.y:null;
-  const [cx,cy,cz]=best.centerL;
+  const floorY=floorYForPin;
+  const dispBestMat=zoomOn?displayPoseL(best.matrix):best.matrix;
   const wpWorld=lPointToWorld(world,cx,cy,cz);
   const planeWorld=lPointToWorld(world,cx,cy,0);
   const floorHeightMm=floorY!=null?(wpWorld[1]-floorY)*1000:null;
   hoveredFloorHeightMm=floorHeightMm;
 
-  const wpKey=waypointIdKey(best);
   let alreadyPinned=pinnedPoints.has(wpKey);
 
-  if(floorY!=null){
+  if(floorY!=null&&!zoomOn){
     floorInspectGroup.visible=true;
     // Thick orange 3D rod extending straight down along gravity from table footprint to physical Quest floor.
     setRodSegment(floorDropRod,planeWorld[0],planeWorld[1],planeWorld[2],planeWorld[0],floorY,planeWorld[2],0.0018);
@@ -5275,62 +6877,91 @@ function updateWaypointInspector(frameInputs,world,pose,now){
     floorInspectGroup.visible=false;
   }
 
-  // Bare-hand Left or Right Thumb+Index pinch (350 ms hold) to pin/unpin the hovered tag or waypoint.
-  // Left-hand pinch is suppressed only when looking directly at the left palm (Meta Quest OS menu / wrist menu).
-  let loaderShown=false;
-  const pinchEligible=isPinchHandEligible({
-    kind:bestProbe.kind,
-    handedness:bestProbe.handedness,
-    pinHoldHand,
-    leftPalmFacingViewer,
-    leftMenuOpen:leftMenuOpenNow,
-  });
-  if(pinchEligible&&bestProbe.input?.hand){
-    const jt=bestProbe.input.getJoint('thumb-tip');
-    const ji=bestProbe.input.getJoint('index-finger-tip');
-    const pDist=(jt&&ji)?Math.hypot(
-      jt.transform.position.x-ji.transform.position.x,
-      jt.transform.position.y-ji.transform.position.y,
-      jt.transform.position.z-ji.transform.position.z,
-    ):Infinity;
-    const PIN_HOLD_MS=350;
-    const pinchThresh=pinHoldSince!=null?0.032:0.024;
-    if(pDist>0.034){
-      pinHoldConsumed=false;
-      pinHoldSince=null;pinHoldWp=null;pinHoldKey=null;pinHoldHand=null;
-    }else if(pDist<pinchThresh&&!pinHoldConsumed){
-      if(pinHoldKey!==wpKey||pinHoldHand!==bestProbe.handedness){
-        pinHoldKey=wpKey;pinHoldWp=best;pinHoldHand=bestProbe.handedness;pinHoldFloorMm=floorHeightMm;pinHoldSince=now;
-      }
-      const prog=Math.min(1,(now-pinHoldSince)/PIN_HOLD_MS);
-      const mx=(jt.transform.position.x+ji.transform.position.x)/2;
-      const my=(jt.transform.position.y+ji.transform.position.y)/2;
-      const mz=(jt.transform.position.z+ji.transform.position.z)/2;
-      pinLoadSprite.visible=true;
-      pinLoadSprite.position.set(mx,my+0.022,mz);
-      const sc=0.032+prog*0.010;
-      pinLoadSprite.scale.set(sc,sc,1);
-      pinLoadMat.opacity=1;
-      drawPinLoader(prog,alreadyPinned?'#ef4444':'#e879f9',alreadyPinned?'×':'+',false);
-      loaderShown=true;
-      if(prog>=1){
-        pinHoldConsumed=true;
-        pinHoldSince=null;pinHoldWp=null;pinHoldKey=null;pinHoldHand=null;
-        togglePinWaypoint(best,floorHeightMm,[mx,my+0.022,mz]);
-        alreadyPinned=pinnedPoints.has(wpKey);
-        hoveredWaypointKey=null;
-        loaderShown=renderPinFlash(now);
-      }
-    }else if(pinHoldSince!=null){
-      pinHoldSince=null;pinHoldWp=null;pinHoldKey=null;pinHoldHand=null;
+  // Unified Bouquet Menu in MEASURE mode (hand-tracking only; controllers keep Trigger).
+  const isHandProbe=bestProbe.kind==='hand';
+  if(isHandProbe){
+    if(!tagRingState.open&&tagRingState.reopenLockedTagId!==wpKey&&(now-calmHoverSinceMs)>=TAG_RING_MENU_DEFAULTS.measureHoverOpenMs){
+      const sideSign=resolveMenuQuadrantSide({pointerHand:bestProbe?.handedness});
+      openTagRingMenu(tagRingState,{tagId:wpKey,mode:'measure',sideSign,anchorPosL:[dcx,dcy,dcz],nowMs:now});
     }
-  }else if(!loaderShown){
-    resetPinHold();
+    if(tagRingState.open&&tagRingState.mode==='measure'&&tagRingState.tagId===wpKey){
+      tagRingState.anchorPosL=[dcx,dcy,dcz];
+      const rootItems=buildTagRingItems({
+        mode:'measure',
+        isPinned:alreadyPinned,
+        extraItems:getTagRingExtras(best,'measure'),
+      });
+      let level=resolveTagRingLevel(rootItems,tagRingState.path);
+      if(level.items.length===0){
+        hideTagRingMenu();
+        hoverPinOrbPosL=null;
+      }else{
+        tagRingState.path=level.validPath;
+        let layout=computeTagRingLayout({
+          tagCenterL:tagRingState.anchorPosL,
+          viewerPosL,
+          viewerRightL:rightL,
+          viewerUpL:upL,
+          items:level.items,
+          depth:level.depth,
+          sideSign:tagRingState.sideSign,
+        });
+        hoverPinOrbPosL=layout.ringCenterL.slice();
+        const menuProbes=enrichProbesForTagMenu(probes,frameInputs.invWorld);
+        const hit=hitTestTagRing(layout,menuProbes);
+        if(hit?.probeId)recordProbeProximity(hit.probeId,hit.dist2D);
+        const dwell=stepTagRingDwell(tagRingState,hit,now);
+        if(dwell.triggered&&hit){
+          if(hit.kind==='back'){
+            stepBackTagRingMenu(tagRingState,now);
+            level=resolveTagRingLevel(rootItems,tagRingState.path);
+            layout=computeTagRingLayout({
+              tagCenterL:tagRingState.anchorPosL,
+              viewerPosL,
+              viewerRightL:rightL,
+              viewerUpL:upL,
+              items:level.items,
+              depth:level.depth,
+              sideSign:tagRingState.sideSign,
+            });
+          }else if(hit.item&&Array.isArray(hit.item.children)&&hit.item.children.length>0){
+            enterTagRingSubmenu(tagRingState,hit.item.id,now);
+            level=resolveTagRingLevel(rootItems,tagRingState.path);
+            layout=computeTagRingLayout({
+              tagCenterL:tagRingState.anchorPosL,
+              viewerPosL,
+              viewerRightL:rightL,
+              viewerUpL:upL,
+              items:level.items,
+              depth:level.depth,
+              sideSign:tagRingState.sideSign,
+            });
+          }else if(hit.item){
+            if(hit.item.id==='pin'){
+              const flashW=lPointToWorld(world,dcx,dcy,dcz);
+              togglePinWaypoint(best,floorHeightMm,[flashW[0],flashW[1]+0.022,flashW[2]]);
+              alreadyPinned=pinnedPoints.has(wpKey);
+              hoveredWaypointKey=null;
+            }else if(typeof hit.item.onSelect==='function'){
+              hit.item.onSelect(best,{now,floorHeightMm});
+            }
+            hideTagRingMenu({lockReopenTagId:wpKey});
+            hoverPinOrbPosL=null;
+          }
+        }
+        if(tagRingState.open&&tagRingState.mode==='measure'){
+          drawTagRingMenuCanvas(layout,level,hit,tagRingState.dwellProgress);
+          positionTagRingMesh(layout);
+        }
+      }
+    }
+  }else if(tagRingState.open&&tagRingState.mode==='measure'){
+    hideTagRingMenu();
+    hoverPinOrbPosL=null;
   }
-
-  if(!loaderShown){
-    renderPinFlash(now);
-  }
+  const pinOrbProg=0;
+  hoverPinOrbHot=false;
+  renderPinFlash(now);
 
   // Show live translucent preview distance rail(s) from pinned points to a newly hovered unpinned waypoint.
   const nextPreviewKey=(!alreadyPinned&&pinnedPoints.size>0)?`${wpKey}:${[...pinnedPoints.keys()].join(',')}`:null;
@@ -5345,7 +6976,7 @@ function updateWaypointInspector(frameInputs,world,pose,now){
   // Position the compact hover card laterally away from the probing hand & viewer line of sight, connected by a thin leader line.
   const avoidPillPos=alreadyPinned?pinnedPoints.get(wpKey)?.pillPosL||null:null;
   const cardLayout=computeHoverCardLayout({
-    tagCenterL:best.centerL,
+    tagCenterL:[dcx,dcy,dcz],
     edgeMm:best.edgeMm,
     viewerPosL,
     viewerRightL:rightL,
@@ -5356,10 +6987,11 @@ function updateWaypointInspector(frameInputs,world,pose,now){
     cardWidthM:HOVER_CARD_W_M,
     cardHeightM:HOVER_CARD_H_M,
   });
-  if(!hoverCardPosL||hoverCardForWpKey!==wpKey){
+  if(!hoverCardPosL){
     hoverCardPosL=cardLayout.cardPos.slice();
     hoverCardForWpKey=wpKey;
-  }else{
+  }else if(!freezeForPinOrb){
+    hoverCardForWpKey=wpKey;
     const cardAlpha=1-Math.exp(-dt*14);
     hoverCardPosL[0]+=(cardLayout.cardPos[0]-hoverCardPosL[0])*cardAlpha;
     hoverCardPosL[1]+=(cardLayout.cardPos[1]-hoverCardPosL[1])*cardAlpha;
@@ -5367,43 +6999,47 @@ function updateWaypointInspector(frameInputs,world,pose,now){
   }
   inspectSprite.visible=true;
   inspectSprite.position.set(hoverCardPosL[0],hoverCardPosL[1],hoverCardPosL[2]);
+  hoverPinOrb.visible=false;
 
   const lAx=hoverCardPosL[0]-cardLayout.screenRight[0]*(cardLayout.sideSign*HOVER_CARD_W_M*0.44)-cardLayout.screenUp[0]*(HOVER_CARD_H_M*0.44);
   const lAy=hoverCardPosL[1]-cardLayout.screenRight[1]*(cardLayout.sideSign*HOVER_CARD_W_M*0.44)-cardLayout.screenUp[1]*(HOVER_CARD_H_M*0.44);
   const lAz=hoverCardPosL[2]-cardLayout.screenRight[2]*(cardLayout.sideSign*HOVER_CARD_W_M*0.44)-cardLayout.screenUp[2]*(HOVER_CARD_H_M*0.44);
-  setRodSegment(inspectLeaderRod,cx,cy,cz,lAx,lAy,lAz,0.00075);
+  setRodSegment(inspectLeaderRod,dcx,dcy,dcz,lAx,lAy,lAz,0.00075);
   inspectLeaderMat.color.setHex(alreadyPinned?0xe879f9:0xfbbf24);
 
-  // Gently dim the hover card while actively pinching so fingers and the pinch ring stay 100% unobstructed.
-  const pinching=pinHoldSince!=null;
-  const fadeAlpha=1-Math.exp(-dt*16);
-  inspectMat.opacity+=((pinching?0.28:1.0)-inspectMat.opacity)*fadeAlpha;
-  inspectLeaderMat.opacity+=((pinching?0.24:0.72)-inspectLeaderMat.opacity)*fadeAlpha;
+  inspectMat.opacity=1.0;
+  inspectLeaderMat.opacity=0.72;
 
   const floorBucket=floorHeightMm!=null?Math.round(floorHeightMm/2):'na';
   const passBucket=bestPassMeta?`${bestPassMeta.passIndex}/${bestPassMeta.passCount}`:'na';
-  const key=`${wpKey}:${bestProbe.kind}:${floorBucket}:${alreadyPinned?1:0}:${passBucket}`;
+  const orbBucket=`${hoverPinOrbHot?1:0}:${Math.round(pinOrbProg*10)}`;
+  const key=`${wpKey}:${bestProbe.kind}:${floorBucket}:${alreadyPinned?1:0}:${passBucket}:${zoomOn?1:0}:${orbBucket}`;
   if(key!==hoveredWaypointKey){
     hoveredWaypointKey=key;
     highlightFrame.geometry=getThickTagFrameGeo(best.edgeMm);
-    _tmpMat4.fromArray(best.matrix).scale(_tmpScale);
+    _tmpMat4.fromArray(dispBestMat).scale(_tmpScale);
     highlightFrame.matrix.copy(_tmpMat4);
     highlightFrame.matrixWorldNeedsUpdate=true;
     _tmpPlaneScale.set((best.edgeMm/1000)*1.12,(best.edgeMm/1000)*1.12,1);
-    _tmpMat4.fromArray(best.matrix).scale(_tmpPlaneScale);
+    _tmpMat4.fromArray(dispBestMat).scale(_tmpPlaneScale);
     highlightPlane.matrix.copy(_tmpMat4);
     highlightPlane.matrixWorldNeedsUpdate=true;
-    setTagOriginDot(highlightOriginDot,best.matrix,best.edgeMm);
-    // Thick 3D rods all meeting at the table footprint (cx, cy, 0):
-    setRodSegment(dropRod,cx,cy,cz,cx,cy,0,0.0018);
-    dropRing.position.set(cx,cy,0.0018);
-    // Red X directly at y = y_measured: (cx, cy) -> (0, cy) on Y-arm.
-    setRodSegment(xAxisRod,cx,cy,0.0018,0,cy,0.0018,0.0018);
-    xHitRing.position.set(0,cy,0.0018);
-    // Green Y straight down to X-arm: (cx, cy) -> (cx, 0).
-    setRodSegment(yAxisRod,cx,cy,0.0018,cx,0,0.0018,0.0018);
-    yHitRing.position.set(cx,0,0.0018);
-    drawWaypointCard(inspectCanvas,inspectTex,best,bestProbe.kind,floorHeightMm,{alreadyPinned,passInfo:bestPassMeta});
+    setTagOriginDot(highlightOriginDot,dispBestMat,best.edgeMm);
+    dropRod.visible=!zoomOn;dropRing.visible=!zoomOn;
+    xAxisRod.visible=!zoomOn;xHitRing.visible=!zoomOn;
+    yAxisRod.visible=!zoomOn;yHitRing.visible=!zoomOn;
+    if(!zoomOn){
+      // Thick 3D rods all meeting at the table footprint (cx, cy, 0):
+      setRodSegment(dropRod,cx,cy,cz,cx,cy,0,0.0018);
+      dropRing.position.set(cx,cy,0.0018);
+      // Red X directly at y = y_measured: (cx, cy) -> (0, cy) on Y-arm.
+      setRodSegment(xAxisRod,cx,cy,0.0018,0,cy,0.0018,0.0018);
+      xHitRing.position.set(0,cy,0.0018);
+      // Green Y straight down to X-arm: (cx, cy) -> (cx, 0).
+      setRodSegment(yAxisRod,cx,cy,0.0018,cx,0,0.0018,0.0018);
+      yHitRing.position.set(cx,0,0.0018);
+    }
+    drawWaypointCard(inspectCanvas,inspectTex,best,bestProbe.kind,floorHeightMm,{alreadyPinned,passInfo:bestPassMeta,pinOrbHot:hoverPinOrbHot,pinOrbProg});
   }
 
   // --- Dual-Hand Hover: if the other hand/controller simultaneously hovers a second tag, show its own Floating Infobar + live Δmm distance rail ---
@@ -5414,10 +7050,12 @@ function updateWaypointInspector(frameInputs,world,pose,now){
     const candidates2=[];
     const collectCandidate2=(wp,pr)=>{
       if(wp===best)return;
-      const dx=pr.pos[0]-wp.centerL[0],dy=pr.pos[1]-wp.centerL[1],dz=pr.pos[2]-wp.centerL[2];
+      const dispCenter=zoomOn?displayPointL(wp.centerL):wp.centerL;
+      const dx=pr.pos[0]-dispCenter[0],dy=pr.pos[1]-dispCenter[1],dz=pr.pos[2]-dispCenter[2];
       const cutoff=0.16+wp.edgeMm*0.00072;
       if(dx*dx+dy*dy+dz*dz>cutoff*cutoff)return;
-      const m=tagSurfaceMetrics(wp.matrix,wp.edgeMm,pr.pos);
+      const dispMat=zoomOn?displayPoseL(wp.matrix):wp.matrix;
+      const m=tagSurfaceMetrics(dispMat,wp.edgeMm,pr.pos);
       recordProbeProximity(pr.probeId,m.surfaceDist);
       if(m.surfaceDist>thresh2)return;
       const pm=wp.isTrailPoint?getWaypointPassMeta(wp):null;
@@ -5433,22 +7071,28 @@ function updateWaypointInspector(frameInputs,world,pose,now){
         passMeta:pm,
       });
     };
-    for(const entry of movableTools.values()){
-      if(entry.currentPose){
-        for(const pr of otherProbes)collectCandidate2(entry.currentPose,pr);
-      }
-      for(const wp of entry.waypoints){
+    if(zoomOn){
+      for(const wp of trailZoomState.activeWaypoints){
         for(const pr of otherProbes)collectCandidate2(wp,pr);
       }
-    }
-    for(const extra of placedExtras.values()){
-      if(!extra.wp)continue;
-      for(const pr of otherProbes)collectCandidate2(extra.wp,pr);
-    }
-    for(const vis of perimeterTagVisuals.values()){
-      if(!vis.visible||!vis.wp)continue;
-      if(perimeterFence?.isOffered()&&!perimeterOfferSuppressed&&vis.id===perimeterFence.triggerTagId)continue;
-      for(const pr of otherProbes)collectCandidate2(vis.wp,pr);
+    }else{
+      for(const entry of movableTools.values()){
+        if(entry.currentPose){
+          for(const pr of otherProbes)collectCandidate2(entry.currentPose,pr);
+        }
+        for(const wp of entry.waypoints){
+          for(const pr of otherProbes)collectCandidate2(wp,pr);
+        }
+      }
+      for(const extra of placedExtras.values()){
+        if(!extra.wp)continue;
+        for(const pr of otherProbes)collectCandidate2(extra.wp,pr);
+      }
+      for(const vis of perimeterTagVisuals.values()){
+        if(!vis.visible||!vis.wp)continue;
+        if(perimeterFence?.isOffered()&&!perimeterOfferSuppressed&&vis.id===perimeterFence.triggerTagId)continue;
+        for(const pr of otherProbes)collectCandidate2(vis.wp,pr);
+      }
     }
     if(candidates2.length>0){
       const dualAnchors=pinnedAnchorRefs.length>0
@@ -5484,10 +7128,12 @@ function updateWaypointInspector(frameInputs,world,pose,now){
     const wp2Key=waypointIdKey(best2);
     const alreadyPinned2=pinnedPoints.has(wp2Key);
     const [cx2,cy2,cz2]=best2.centerL;
+    const [dcx2,dcy2,dcz2]=zoomOn?displayPointL(best2.centerL):best2.centerL;
+    const dispBest2Mat=zoomOn?displayPoseL(best2.matrix):best2.matrix;
     const wp2World=lPointToWorld(world,cx2,cy2,cz2);
     const floorHeight2Mm=floorY!=null?(wp2World[1]-floorY)*1000:null;
     const card2Layout=computeHoverCardLayout({
-      tagCenterL:best2.centerL,
+      tagCenterL:[dcx2,dcy2,dcz2],
       edgeMm:best2.edgeMm,
       viewerPosL,
       viewerRightL:rightL,
@@ -5511,26 +7157,30 @@ function updateWaypointInspector(frameInputs,world,pose,now){
     const l2Ax=hoverCard2PosL[0]-card2Layout.screenRight[0]*(card2Layout.sideSign*HOVER_CARD_W_M*0.44)-card2Layout.screenUp[0]*(HOVER_CARD_H_M*0.44);
     const l2Ay=hoverCard2PosL[1]-card2Layout.screenRight[1]*(card2Layout.sideSign*HOVER_CARD_W_M*0.44)-card2Layout.screenUp[1]*(HOVER_CARD_H_M*0.44);
     const l2Az=hoverCard2PosL[2]-card2Layout.screenRight[2]*(card2Layout.sideSign*HOVER_CARD_W_M*0.44)-card2Layout.screenUp[2]*(HOVER_CARD_H_M*0.44);
-    setRodSegment(inspect2LeaderRod,cx2,cy2,cz2,l2Ax,l2Ay,l2Az,0.00075);
+    setRodSegment(inspect2LeaderRod,dcx2,dcy2,dcz2,l2Ax,l2Ay,l2Az,0.00075);
 
     const floor2Bucket=floorHeight2Mm!=null?Math.round(floorHeight2Mm/2):'na';
     const pass2Bucket=best2PassMeta?`${best2PassMeta.passIndex}/${best2PassMeta.passCount}`:'na';
-    const key2=`${wp2Key}:${best2Probe.kind}:${floor2Bucket}:${alreadyPinned2?1:0}:${pass2Bucket}`;
+    const key2=`${wp2Key}:${best2Probe.kind}:${floor2Bucket}:${alreadyPinned2?1:0}:${pass2Bucket}:${zoomOn?1:0}`;
     if(key2!==hoveredWaypoint2Key){
       hoveredWaypoint2Key=key2;
       highlightFrame2.geometry=getThickTagFrameGeo(best2.edgeMm);
-      _tmpMat4.fromArray(best2.matrix).scale(_tmpScale);
+      _tmpMat4.fromArray(dispBest2Mat).scale(_tmpScale);
       highlightFrame2.matrix.copy(_tmpMat4);
       highlightFrame2.matrixWorldNeedsUpdate=true;
       _tmpPlaneScale.set((best2.edgeMm/1000)*1.12,(best2.edgeMm/1000)*1.12,1);
-      _tmpMat4.fromArray(best2.matrix).scale(_tmpPlaneScale);
+      _tmpMat4.fromArray(dispBest2Mat).scale(_tmpPlaneScale);
       highlightPlane2.matrix.copy(_tmpMat4);
       highlightPlane2.matrixWorldNeedsUpdate=true;
-      setTagOriginDot(highlightOriginDot2,best2.matrix,best2.edgeMm);
-      setRodSegment(dropRod2,cx2,cy2,cz2,cx2,cy2,0,0.0018);
-      dropRing2.position.set(cx2,cy2,0.0018);
-      setRodSegment(xAxisRod2,cx2,cy2,0.0018,0,cy2,0.0018,0.0018);
-      setRodSegment(yAxisRod2,cx2,cy2,0.0018,cx2,0,0.0018,0.0018);
+      setTagOriginDot(highlightOriginDot2,dispBest2Mat,best2.edgeMm);
+      dropRod2.visible=!zoomOn;dropRing2.visible=!zoomOn;
+      xAxisRod2.visible=!zoomOn;yAxisRod2.visible=!zoomOn;
+      if(!zoomOn){
+        setRodSegment(dropRod2,cx2,cy2,cz2,cx2,cy2,0,0.0018);
+        dropRing2.position.set(cx2,cy2,0.0018);
+        setRodSegment(xAxisRod2,cx2,cy2,0.0018,0,cy2,0.0018,0.0018);
+        setRodSegment(yAxisRod2,cx2,cy2,0.0018,cx2,0,0.0018,0.0018);
+      }
       drawWaypointCard(inspect2Canvas,inspect2Tex,best2,best2Probe.kind,floorHeight2Mm,{alreadyPinned:alreadyPinned2,passInfo:best2PassMeta});
     }
 
@@ -5556,7 +7206,19 @@ const RIBBON_ACCENTS=[
 ];
 function ribbonThemeFor(tagId){return RIBBON_ACCENTS[Math.abs(tagId)%RIBBON_ACCENTS.length];}
 
-const MAX_LINE_PTS=1200;
+// Trail vertices per tag. Allocated when a tag's trail is created, so the Advanced-menu slider applies to trails created afterwards.
+const TRAIL_CAP_MIN=3000,TRAIL_CAP_MAX=50000,TRAIL_CAP_DEFAULT=25000;
+const trailCapEl=$('trailCap'),trailCapValEl=$('trailCapVal');
+function currentTrailCapacity(){
+  const v=Math.round(Number(trailCapEl?.value));
+  return Number.isFinite(v)?Math.max(TRAIL_CAP_MIN,Math.min(TRAIL_CAP_MAX,v)):TRAIL_CAP_DEFAULT;
+}
+function syncTrailCapLabel(){
+  if(!trailCapValEl)return;
+  const n=currentTrailCapacity();
+  trailCapValEl.textContent=`${n.toLocaleString('en-US')} vertices ≈ ${(n*REC_SPACING_MM/1000).toFixed(0)} m at ${REC_SPACING_MM} mm`;
+}
+if(trailCapEl){trailCapEl.oninput=syncTrailCapLabel;syncTrailCapLabel();}
 
 function blendRigid(a,b,alpha){
   const t=Math.max(0,Math.min(1,alpha));
@@ -5626,48 +7288,309 @@ function drawLiveBadge(entry,mode,coupled=false){
   const near=mode==='near',locked=mode==='locked';
   const stroke=rec?'#ef4444':(coupled?'#4ade80':(fastTracked?'#fbbf24':(near?'#22d3ee':(locked?'#4ade80':entry.theme.css))));
   const fill=rec?'rgba(45,8,14,0.92)':(coupled?'rgba(8,30,22,0.92)':(fastTracked?'rgba(34,24,6,0.92)':(near?'rgba(8,28,36,0.92)':'rgba(6,11,20,0.86)')));
-  const statusSymbol=rec
-    ?(coupled?'● ✋':(fastTracked?'● ⚡':'●'))
-    :(coupled?(armedIdle?'○ ✋':'✋'):(near?'◉':(fastTracked?(armedIdle?'○ ⚡':'⚡'):(armedIdle?'○':''))));
-  const statusColor=rec?'#fca5a5':(armedIdle?'#f87171':(coupled?'#86efac':(fastTracked?'#fde047':(near?'#67e8f9':entry.theme.css))));
-  drawTagMatrixFace(entry.faceSlot,`live:${key}`,`${entry.tagId}`,stroke,{fill,statusSymbol,statusColor});
+  // Fixed corner icons: BL = yellow Origin dot, TL = ⚡ Fast-Track, TR = ✋ Hand-Coupled, BR = ●/○/◉ Recording/Hover
+  const topLeftIcon=fastTracked?'⚡':'';
+  const topRightIcon=coupled?'✋':'';
+  const bottomRightIcon=rec?'●':(armedIdle?'○':(near?'◉':''));
+  const bottomRightColor=rec?'#ef4444':(armedIdle?'#f87171':'#67e8f9');
+  drawTagMatrixFace(entry.faceSlot,`live:${key}`,`${entry.tagId}`,stroke,{
+    fill,showOriginDot:true,topLeftIcon,topLeftColor:'#fde047',topRightIcon,topRightColor:'#86efac',bottomRightIcon,bottomRightColor,
+  });
 }
 
-function drawRecOrbPill(entry,recording,hot){
-  const key=`${recording?1:0}:${hot?1:0}`;
-  if(key===entry.recPillKey||entry.recPillSlot<0)return;
-  entry.recPillKey=key;
-  badgeAtlas.draw(entry.recPillSlot,`rec:${key}`,(ctx,w,h)=>{
-    ctx.scale(w/128,h/128);
-    ctx.fillStyle=recording?'rgba(58,12,18,0.94)':'rgba(10,18,30,0.88)';
-    ctx.beginPath();ctx.arc(64,64,56,0,Math.PI*2);ctx.fill();
-    ctx.strokeStyle=hot?'#fef08a':(recording?'#ef4444':'rgba(248,113,113,0.72)');
-    ctx.lineWidth=hot?7:(recording?5:4.5);ctx.stroke();
-    if(recording){
-      ctx.fillStyle=hot?'#ffffff':'#fca5a5';
-      ctx.beginPath();ctx.roundRect(42,42,44,44,9);ctx.fill();
-    }else{
-      ctx.strokeStyle=hot?'rgba(255,255,255,0.85)':'rgba(248,113,113,0.48)';
-      ctx.lineWidth=3.5;
-      ctx.beginPath();ctx.arc(64,64,34,0,Math.PI*2);ctx.stroke();
-      ctx.fillStyle=hot?'#ff5c5c':'#ef4444';
-      ctx.beginPath();ctx.arc(64,64,23,0,Math.PI*2);ctx.fill();
+// Single-focus, mode-aware 3D Handed Quadrant-Fan Menu for AprilTags & MEASURE waypoints
+// (1 billboard draw call + vivid magenta spokes; ALL buttons strictly in Top-Right for right hand / Top-Left when mirrored).
+const TAG_RING_CANVAS_PX=512;
+const TAG_RING_PLANE_HALF_M=0.072; // 14.4 cm quad -> 4.4 cm quadrant arc + 1.3 cm petals + hover label
+const TAG_RING_PX_PER_M=(TAG_RING_CANVAS_PX*0.5)/TAG_RING_PLANE_HALF_M;
+const tagRingState=createTagRingMenuState();
+// Extensible per-mode tree provider registry for future tag roles/sources (e.g. fog fountain, light).
+const tagRingExtraProviders=[];
+const tagRingCanvas=document.createElement('canvas');
+tagRingCanvas.width=TAG_RING_CANVAS_PX;tagRingCanvas.height=TAG_RING_CANVAS_PX;
+const tagRingTex=makeUiTexture(tagRingCanvas);
+const tagRingMat=new THREE.MeshBasicMaterial({
+  map:tagRingTex,transparent:true,depthTest:true,depthWrite:false,side:THREE.DoubleSide,
+});
+const tagRingMesh=new THREE.Mesh(
+  new THREE.PlaneGeometry(TAG_RING_PLANE_HALF_M*2,TAG_RING_PLANE_HALF_M*2),
+  tagRingMat,
+);
+tagRingMesh.visible=false;
+tagRingMesh.renderOrder=15;
+tagRingMesh.matrixAutoUpdate=false;
+root.add(tagRingMesh);
+
+// Vivid magenta 3D leader rod connecting the tag center directly to the bouquet's neutral center anchor.
+const tagRingLeaderGeo=new THREE.CylinderGeometry(0.0011,0.0011,1,8,1);
+const tagRingLeaderMat=new THREE.MeshBasicMaterial({
+  color:0xff00ff,transparent:true,opacity:0.95,depthTest:true,depthWrite:false,
+});
+const tagRingLeaderLine=new THREE.Mesh(tagRingLeaderGeo,tagRingLeaderMat);
+tagRingLeaderLine.visible=false;
+tagRingLeaderLine.renderOrder=14;
+root.add(tagRingLeaderLine);
+const _tagRingLeaderUp=new THREE.Vector3(0,1,0);
+const _tagRingLeaderDir=new THREE.Vector3();
+const _tagRingLeaderQuat=new THREE.Quaternion();
+
+// Always-visible upper-corner menu trigger dots for all resting tags (2 instanced draw calls total, zero GC).
+// Placed cleanly outside the upper-right (or mirrored upper-left) tag corner so pointing never occludes the tag.
+const MAX_TAG_TRIGGER_DOTS=32;
+const tagTriggerDotGeo=new THREE.SphereGeometry(1,12,10);
+const tagTriggerDotMat=new THREE.MeshBasicMaterial({
+  color:0xffffff,transparent:true,opacity:0.92,depthTest:true,depthWrite:false,
+});
+const tagTriggerDotMesh=new THREE.InstancedMesh(tagTriggerDotGeo,tagTriggerDotMat,MAX_TAG_TRIGGER_DOTS);
+tagTriggerDotMesh.count=0;
+tagTriggerDotMesh.visible=false;
+tagTriggerDotMesh.frustumCulled=false;
+tagTriggerDotMesh.renderOrder=14;
+root.add(tagTriggerDotMesh);
+
+const tagTriggerHaloGeo=new THREE.RingGeometry(0.68,1.0,20);
+const tagTriggerHaloMat=new THREE.MeshBasicMaterial({
+  color:0xffffff,side:THREE.DoubleSide,transparent:true,opacity:0.62,depthTest:true,depthWrite:false,
+});
+const tagTriggerHaloMesh=new THREE.InstancedMesh(tagTriggerHaloGeo,tagTriggerHaloMat,MAX_TAG_TRIGGER_DOTS);
+tagTriggerHaloMesh.count=0;
+tagTriggerHaloMesh.visible=false;
+tagTriggerHaloMesh.frustumCulled=false;
+tagTriggerHaloMesh.renderOrder=14;
+root.add(tagTriggerHaloMesh);
+
+const _trigMat=new THREE.Matrix4();
+const _trigColor=new THREE.Color();
+const _trigIdleDotCol=new THREE.Color(0xe879f9);
+const _trigHotDotCol=new THREE.Color(0xffffff);
+const _trigIdleHaloCol=new THREE.Color(0xc026d3);
+const _trigHotHaloCol=new THREE.Color(0xff00ff);
+
+function hideTagTriggerDots(){
+  tagTriggerDotMesh.count=0;
+  tagTriggerDotMesh.visible=false;
+  tagTriggerHaloMesh.count=0;
+  tagTriggerHaloMesh.visible=false;
+}
+
+let tagRingLastDrawKey='';
+const _tagRingMat4=new THREE.Matrix4();
+
+function hideTagRingMenu(opts){
+  closeTagRingMenu(tagRingState,opts);
+  tagRingMesh.visible=false;
+  tagRingLeaderLine.visible=false;
+}
+
+function getTagRingExtras(entry,mode){
+  if(!tagRingExtraProviders.length)return null;
+  const out=[];
+  for(const fn of tagRingExtraProviders){
+    const res=fn(entry,mode);
+    if(Array.isArray(res))for(const it of res)if(it&&it.id)out.push(it);
+  }
+  return out.length?out:null;
+}
+
+// Explicit [🔍 ZOOM] Bouquet Menu action whenever 2+ pins sit on the hovered waypoint's trail strand.
+tagRingExtraProviders.push((wp,mode)=>{
+  if(mode!=='measure'||trailZoomActive()||!wp?.isTrailPoint||!(wp.segmentIndex>=1))return null;
+  const sk=`${wp.tagId}:${wp.segmentIndex}`;
+  const strandPins=[];
+  for(const pin of pinnedPoints.values()){
+    const pw=pin.wp;
+    if(pw?.isTrailPoint&&pw.tagId===wp.tagId&&pw.segmentIndex===wp.segmentIndex)strandPins.push(pw);
+  }
+  if(strandPins.length<2)return null;
+  strandPins.sort((a,b)=>(a.lineSeq??0)-(b.lineSeq??0));
+  const wpA=strandPins[0],wpB=strandPins[strandPins.length-1];
+  return [{
+    id:'zoom-span',
+    label:'ZOOM',
+    icon:'🔍',
+    accent:'#38bdf8',
+    onSelect:(selectedWp)=>{
+      const entry=movableTools.get(wpA.tagId);
+      if(entry&&enterTrailZoom(entry,wpA,wpB,{targetMidL:selectedWp?.centerL||wpA.centerL})){
+        hoveredWaypointKey=null;hoveredWaypoint2Key=null;
+        releaseRailSlots(dualHandRailSlots);dualHandRailKey=null;
+        releaseRailSlots(previewRailSlots);previewKey=null;
+      }
+    },
+  }];
+});
+
+function positionTagRingMesh(layout){
+  const r=layout.screenRight,u=layout.screenUp,f=layout.toEye,c=layout.ringCenterL,t=layout.tagCenterL;
+  const e=_tagRingMat4.elements;
+  e[0]=r[0];e[1]=r[1];e[2]=r[2];e[3]=0;
+  e[4]=u[0];e[5]=u[1];e[6]=u[2];e[7]=0;
+  e[8]=f[0];e[9]=f[1];e[10]=f[2];e[11]=0;
+  e[12]=c[0];e[13]=c[1];e[14]=c[2];e[15]=1;
+  tagRingMesh.matrix.copy(_tagRingMat4);
+  tagRingMesh.matrixWorldNeedsUpdate=true;
+  tagRingMesh.visible=true;
+
+  _tagRingLeaderDir.set(c[0]-t[0],c[1]-t[1],c[2]-t[2]);
+  const len=_tagRingLeaderDir.length();
+  if(len>1e-4){
+    _tagRingLeaderDir.multiplyScalar(1/len);
+    _tagRingLeaderQuat.setFromUnitVectors(_tagRingLeaderUp,_tagRingLeaderDir);
+    tagRingLeaderLine.position.set((t[0]+c[0])*0.5,(t[1]+c[1])*0.5,(t[2]+c[2])*0.5);
+    tagRingLeaderLine.quaternion.copy(_tagRingLeaderQuat);
+    tagRingLeaderLine.scale.set(1,len,1);
+    tagRingLeaderLine.visible=true;
+  }else{
+    tagRingLeaderLine.visible=false;
+  }
+}
+
+function drawTagRingIcon(ctx,icon,cx,cy,hot,item){
+  ctx.save();
+  if(icon==='record'){
+    ctx.strokeStyle=hot?'rgba(255,255,255,0.92)':'rgba(248,113,113,0.65)';
+    ctx.lineWidth=3.6;
+    ctx.beginPath();ctx.arc(cx,cy,18,0,Math.PI*2);ctx.stroke();
+    ctx.fillStyle=hot?'#ff6b6b':'#ef4444';
+    ctx.beginPath();ctx.arc(cx,cy,11.5,0,Math.PI*2);ctx.fill();
+  }else if(icon==='stop'){
+    ctx.fillStyle=hot?'#ffffff':'#fca5a5';
+    ctx.beginPath();ctx.roundRect(cx-12,cy-12,24,24,5);ctx.fill();
+  }else if(icon==='pin'){
+    drawPinIconPath(ctx,cx,cy+1,36,hot?'#ffffff':'#67e8f9','rgba(8,22,34,0.96)');
+  }else if(icon==='back'){
+    ctx.strokeStyle=hot?'#ffffff':'#67e8f9';
+    ctx.lineWidth=4.2;ctx.lineCap='round';ctx.lineJoin='round';
+    ctx.beginPath();
+    ctx.moveTo(cx+12,cy);ctx.lineTo(cx-11,cy);
+    ctx.moveTo(cx-2,cy-9);ctx.lineTo(cx-12,cy);ctx.lineTo(cx-2,cy+9);
+    ctx.stroke();
+  }else if(icon==='more'){
+    ctx.fillStyle=hot?'#ffffff':'#cbd5e1';
+    for(const dx of [-11,0,11]){
+      ctx.beginPath();ctx.arc(cx+dx,cy,3.6,0,Math.PI*2);ctx.fill();
     }
-  });
+  }else{
+    ctx.fillStyle=hot?'#ffffff':(item?.accent||'#e2e8f0');
+    ctx.font='700 21px ui-sans-serif, system-ui, sans-serif';
+    ctx.textAlign='center';ctx.textBaseline='middle';
+    ctx.fillText((item?.label||'?').slice(0,2).toUpperCase(),cx,cy+1);
+  }
+  ctx.restore();
 }
 
-function drawMarkOrbPill(entry,hot){
-  const key=`${hot?1:0}`;
-  if(key===entry.markPillKey||entry.markPillSlot<0)return;
-  entry.markPillKey=key;
-  badgeAtlas.draw(entry.markPillSlot,`mark:${key}`,(ctx,w,h)=>{
-    ctx.scale(w/128,h/128);
-    ctx.fillStyle='rgba(8,22,34,0.88)';
-    ctx.beginPath();ctx.arc(64,64,56,0,Math.PI*2);ctx.fill();
-    ctx.strokeStyle=hot?'#fef08a':'rgba(34,211,238,0.72)';
-    ctx.lineWidth=hot?7:4.5;ctx.stroke();
-    drawPinIconPath(ctx,64,65,62,hot?'#ffffff':'#67e8f9','rgba(8,22,34,0.96)');
-  });
+function drawTagRingMenuCanvas(layout,level,hoveredHit,dwellProgress){
+  const hoverKey=hoveredHit?hoveredHit.key:'n';
+  const progBucket=Math.round((dwellProgress||0)*40);
+  const itemsKey=layout.petals.map((p)=>`${p.key}:${p.item?.icon}:${p.item?.active?1:0}:${p.quadrantDeg}`).join('|');
+  const key=`${layout.sideSign}:${level.depth}:${level.title}:${hoverKey}:${progBucket}:${itemsKey}`;
+  if(key===tagRingLastDrawKey)return;
+  tagRingLastDrawKey=key;
+
+  const ctx=tagRingCanvas.getContext('2d');
+  const S=TAG_RING_CANVAS_PX;
+  const cx=S*0.5,cy=S*0.5;
+  ctx.clearRect(0,0,S,S);
+
+  // Vivid magenta radial spokes from tag center to each petal + subtle 90° quarter-arc guide in the active upper quadrant.
+  const orbitPx=layout.orbitRadiusM*TAG_RING_PX_PER_M;
+  const s=layout.sideSign<0?-1:1;
+  ctx.save();
+  ctx.strokeStyle='rgba(148,163,184,0.22)';
+  ctx.lineWidth=2;
+  ctx.setLineDash([6,8]);
+  ctx.beginPath();
+  if(s>0){
+    ctx.arc(cx,cy,orbitPx,-Math.PI*0.5,0,false);
+  }else{
+    ctx.arc(cx,cy,orbitPx,-Math.PI,-Math.PI*0.5,false);
+  }
+  ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.strokeStyle='rgba(255,0,255,0.86)';
+  ctx.lineWidth=3.5;
+  ctx.lineCap='round';
+  for(const p of layout.petals){
+    const px=cx+p.offset2D[0]*TAG_RING_PX_PER_M;
+    const py=cy-p.offset2D[1]*TAG_RING_PX_PER_M;
+    ctx.beginPath();ctx.moveTo(cx,cy);ctx.lineTo(px,py);ctx.stroke();
+  }
+  ctx.fillStyle='#ff00ff';
+  ctx.beginPath();ctx.arc(cx,cy,6.5,0,Math.PI*2);ctx.fill();
+  ctx.restore();
+
+  // Draw discrete circular petals at fixed clock slots.
+  for(const p of layout.petals){
+    const hot=hoveredHit?.key===p.key;
+    const item=p.item;
+    const accent=item?.accent||'#38bdf8';
+    const px=cx+p.offset2D[0]*TAG_RING_PX_PER_M;
+    const py=cy-p.offset2D[1]*TAG_RING_PX_PER_M;
+    const rPx=p.radiusM*TAG_RING_PX_PER_M*(hot?1.08:1.0);
+
+    ctx.save();
+    ctx.beginPath();ctx.arc(px,py,rPx,0,Math.PI*2);
+    if(hot){
+      ctx.fillStyle=item?.active?'rgba(115,20,32,0.96)':'rgba(20,44,68,0.95)';
+    }else{
+      ctx.fillStyle=item?.active?'rgba(62,14,22,0.90)':'rgba(9,17,29,0.88)';
+    }
+    ctx.fill();
+    ctx.strokeStyle=hot?'rgba(254,240,138,0.85)':(item?.active?'rgba(239,68,68,0.82)':'rgba(148,163,184,0.42)');
+    ctx.lineWidth=hot?3.5:2.4;
+    ctx.stroke();
+
+    // Radial 400 ms Auto-Select Dwell progress ring directly around the hovered petal.
+    if(hot&&dwellProgress>0.01){
+      const startA=-Math.PI*0.5;
+      const endA=startA+Math.PI*2*Math.min(1,dwellProgress);
+      ctx.beginPath();ctx.arc(px,py,rPx+4,startA,endA,false);
+      ctx.strokeStyle=accent;
+      ctx.lineWidth=6.5;
+      ctx.lineCap='round';
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    drawTagRingIcon(ctx,item?.icon,px,py,hot,item);
+
+    // Subtle branch indicator dot on petals that open a deeper tree level.
+    if(Array.isArray(item?.children)&&item.children.length>0){
+      ctx.fillStyle=hot?'#fef08a':'rgba(148,163,184,0.85)';
+      ctx.beginPath();ctx.arc(px,py+rPx-10,3.2,0,Math.PI*2);ctx.fill();
+    }
+  }
+
+  // Floating compact hover label (or submenu title) cleanly BELOW the bouquet so it never blocks the AprilTag above.
+  let pillText='';
+  let pillAccent='#38bdf8';
+  if(hoveredHit?.item){
+    pillText=hoveredHit.item.label||hoveredHit.item.id;
+    pillAccent=hoveredHit.item.accent||'#38bdf8';
+  }else if(level.title){
+    pillText=level.title;
+    pillAccent='#94a3b8';
+  }
+  if(pillText){
+    ctx.save();
+    ctx.font='700 24px ui-sans-serif, system-ui, sans-serif';
+    const tw=ctx.measureText(pillText).width;
+    const pw=Math.min(S-36,tw+34);
+    const ph=38;
+    const lx=Math.max(12,Math.min(S-pw-12,cx+s*72-pw*0.5));
+    const ly=12;
+    ctx.fillStyle='rgba(8,14,24,0.92)';
+    ctx.beginPath();ctx.roundRect(lx,ly,pw,ph,ph*0.5);ctx.fill();
+    ctx.strokeStyle=pillAccent;
+    ctx.lineWidth=2.4;
+    ctx.stroke();
+    ctx.fillStyle='#f8fafc';
+    ctx.textAlign='center';ctx.textBaseline='middle';
+    ctx.fillText(pillText,lx+pw*0.5,ly+ph*0.5+1);
+    ctx.restore();
+  }
+
+  tagRingTex.needsUpdate=true;
 }
 
 const _trailColorTmp=new THREE.Color();
@@ -5853,8 +7776,14 @@ function syncMeasurementTrailFocus({force=false}={}){
   const pinnedTimeCopyKeys=[];
   const hoveredTimeCopyKeys=[];
 
+  const zoomDimActive=!extraScanActive&&trailZoomActive();
+  if(rawDots?.material)rawDots.material.opacity=zoomDimActive?0.10:0.38;
+
   if(extraScanActive){
     focusKey='scan';
+  }else if(zoomDimActive){
+    const sub=trailZoomState.sub;
+    focusKey=`zoom|${sub.strandKey}|${sub.minSeq}:${sub.maxSeq}|${trailColorMode}`;
   }else{
     const pinnedStrandCounts=new Map();
     for(const [k,pin] of pinnedPoints.entries()){
@@ -5902,11 +7831,36 @@ function syncMeasurementTrailFocus({force=false}={}){
   if(!force&&focusKey===lastMeasureTrailFocusKey)return;
   lastMeasureTrailFocusKey=focusKey;
 
-  const focus=buildTrailMeasureFocus({
-    active:!extraScanActive,
-    pinnedPoints:pinnedTrailWps,
-    hoveredPoints:hoveredTrailWps,
-  });
+  const focus=zoomDimActive
+    ?{
+      active:true,
+      hasFocus:true,
+      strands:new Map([[trailZoomState.sub.strandKey,{
+        state:'pinned_span',
+        pinSeqs:[trailZoomState.sub.minSeq,trailZoomState.sub.maxSeq],
+        hoverSeqs:[],
+      }]]),
+    }
+    :buildTrailMeasureFocus({
+      active:!extraScanActive,
+      pinnedPoints:pinnedTrailWps,
+      hoveredPoints:hoveredTrailWps,
+    });
+  // 3-layer zoom context hierarchy:
+  // 1) Other unrelated trails: muted gray (0.18)
+  // 2) Full parent trail outside the cut: keeps true trail color with light transparency (0.48)
+  // 3) Original 1:1 cut source span [minSeq..maxSeq]: clearly highlighted (0.88, 1.38x)
+  // 4) Lifted zoomed subsegment in front of the user: full 1.0 visual dominance
+  const zoomContextStyle=zoomDimActive?{
+    unrelatedFade:0.18,
+    unrelatedRadiusScale:0.72,
+    pinnedOuterFade:0.48,
+    pinnedOuterDesat:0.08,
+    pinnedOuterRadiusScale:0.92,
+    pinnedSpanFade:0.88,
+    pinnedSpanRadiusScale:1.38,
+    pinnedSpanLiftId:0.28,
+  }:null;
 
   const preserveChroma=trailColorMode==='speed';
   const cursorRef={idx:0};
@@ -5927,6 +7881,7 @@ function syncMeasurementTrailFocus({force=false}={}){
         outRadii:entry.lineRadii,
         outFades:entry.lineFades,
         outColors:entry.lineRenderColors,
+        style:zoomContextStyle,
       });
 
       let targetMat=trailLineMat;
@@ -5956,6 +7911,7 @@ function syncMeasurementTrailFocus({force=false}={}){
         fromIndex:0,
         sortByFade,
       });
+      syncEntryOriginRailStyle(entry,summary);
     }
 
     if(entry.dotsMesh&&entry.waypoints.length>0){
@@ -6086,21 +8042,23 @@ function ensureMovableTrailVisuals(entry){
     entry.uniqueLinearRgb=[accentCol.r,accentCol.g,accentCol.b];
   }
   if(!entry.trailTube){
-    const rawLinePositions=new Float32Array(MAX_LINE_PTS*3);
-    const linePositions=new Float32Array(MAX_LINE_PTS*3);
-    const lineSpeeds=new Float32Array(MAX_LINE_PTS);
-    const lineColors=new Float32Array(MAX_LINE_PTS*3);
-    const lineRenderColors=new Float32Array(MAX_LINE_PTS*3);
-    const lineRadii=new Float32Array(MAX_LINE_PTS);
+    const lineCap=currentTrailCapacity();
+    entry.lineCap=lineCap;
+    const rawLinePositions=new Float32Array(lineCap*3);
+    const linePositions=new Float32Array(lineCap*3);
+    const lineSpeeds=new Float32Array(lineCap);
+    const lineColors=new Float32Array(lineCap*3);
+    const lineRenderColors=new Float32Array(lineCap*3);
+    const lineRadii=new Float32Array(lineCap);
     lineRadii.fill(PATHLINE_DEFAULTS.lineRadiusM);
-    const lineFades=new Float32Array(MAX_LINE_PTS);
+    const lineFades=new Float32Array(lineCap);
     lineFades.fill(PATHLINE_DEFAULTS.lineOpacity);
-    const lineRoles=new Uint8Array(MAX_LINE_PTS);
-    const lineOutside=new Uint8Array(MAX_LINE_PTS);
-    const lineBreaks=new Uint8Array(MAX_LINE_PTS);
-    const lineSegmentIds=new Uint32Array(MAX_LINE_PTS);
-    const lineSeqs=new Uint32Array(MAX_LINE_PTS);
-    const trailTube=createPathTubeMesh(MAX_LINE_PTS,trailLineMat,{
+    const lineRoles=new Uint8Array(lineCap);
+    const lineOutside=new Uint8Array(lineCap);
+    const lineBreaks=new Uint8Array(lineCap);
+    const lineSegmentIds=new Uint32Array(lineCap);
+    const lineSeqs=new Uint32Array(lineCap);
+    const trailTube=createPathTubeMesh(lineCap,trailLineMat,{
       radius:PATHLINE_DEFAULTS.lineRadiusM,
       sides:PATHLINE_DEFAULTS.lineSides,
       vertexColors:true,
@@ -6110,6 +8068,7 @@ function ensureMovableTrailVisuals(entry){
       name:`trail-${entry.tagId}`,
     });
     extraRoot.add(trailTube.mesh);
+    trailTube.mesh.visible=trailLineAlpha>0.01;
     entry.trailTube=trailTube;
     entry.rawLinePositions=rawLinePositions;
     entry.linePositions=linePositions;
@@ -6125,6 +8084,32 @@ function ensureMovableTrailVisuals(entry){
     entry.lineSeqs=lineSeqs;
     entry.lastTrailFenceVer=perimeterFence?.version?.()??-1;
   }
+  if(!entry.originRailTube){
+    const lineCap=entry.lineCap||currentTrailCapacity();
+    entry.originRailOffsetM=originRailOffsetM(entry.edgeMm);
+    entry.rawOriginDirs=new Float32Array(lineCap*3);
+    entry.originDirs=new Float32Array(lineCap*3);
+    entry.originNormals=new Float32Array(lineCap*3);
+    entry.originRailPositions=new Float32Array(lineCap*3);
+    entry.originCrossovers=new Float32Array(lineCap);
+    entry.originRailRadii=new Float32Array(lineCap);
+    entry.originRailRadii.fill(TRAIL_ORIENTATION_DEFAULTS.railThinRadiusM);
+    entry.originRailFades=new Float32Array(lineCap);
+    entry.originRailFades.fill(TRAIL_ORIENTATION_DEFAULTS.railNormalFade);
+    entry.originRailHiddenByFocus=false;
+    const originRailTube=createPathTubeMesh(lineCap,originRailNearMat,{
+      radius:TRAIL_ORIENTATION_DEFAULTS.railThinRadiusM,
+      sides:TRAIL_ORIENTATION_DEFAULTS.railSides,
+      vertexColors:false,
+      dashAttribute:false,
+      fadeAttribute:true,
+      renderOrder:2,
+      name:`origin-rail-${entry.tagId}`,
+    });
+    extraRoot.add(originRailTube.mesh);
+    originRailTube.mesh.visible=trailLineAlpha>0.01;
+    entry.originRailTube=originRailTube;
+  }
   if(!entry.dotsMesh){
     const dotColor=new THREE.Color(0xf8fafc).lerp(accentCol,0.65);
     const timeCopyDotColor=new THREE.Color(0x67e8f9);
@@ -6139,6 +8124,33 @@ function ensureMovableTrailVisuals(entry){
     entry.dotColor=dotColor;
     entry.timeCopyDotColor=timeCopyDotColor;
   }
+}
+
+function syncEntryOriginRailStyle(entry,focusSummary=null){
+  if(!entry?.originRailTube||entry.lineCount<=0)return;
+  const hasFocus=Boolean(focusSummary?.hasFocus);
+  const res=evaluateOriginRailStyle({
+    lineCount:entry.lineCount,
+    lineRoles:entry.lineRoles,
+    crossoverWeights:entry.originCrossovers,
+    hasFocus,
+    outRadii:entry.originRailRadii,
+    outFades:entry.originRailFades,
+  });
+  const hideUnrelated=hasFocus&&!res.hasActiveVertex;
+  entry.originRailHiddenByFocus=hideUnrelated;
+  entry.originRailTube.mesh.visible=trailLineAlpha>0.01&&!hideUnrelated;
+  if(hideUnrelated)return;
+  const targetMat=(hasFocus&&res.hasActiveVertex)?originRailFocusMat:originRailNearMat;
+  const targetOrder=(hasFocus&&res.hasActiveVertex)?3:2;
+  if(entry.originRailTube.mesh.material!==targetMat)entry.originRailTube.mesh.material=targetMat;
+  entry.originRailTube.mesh.renderOrder=targetOrder;
+  entry.originRailTube.syncFromPositions(entry.originRailPositions,entry.lineCount,{
+    radii:entry.originRailRadii,
+    fades:entry.originRailFades,
+    breakFlags:entry.lineBreaks,
+    fromIndex:0,
+  });
 }
 
 const MAX_WAKE_OUT_PTS=MOTION_WAKE_DEFAULTS.maxPoints+2;
@@ -6245,29 +8257,13 @@ function createMovableTool(tagId,edgeMm){
   if(axesSlot>=0)axesBatch.setVisible(axesSlot,false);
   const faceSlot=tagFaceAtlas.acquire();
   if(faceSlot>=0)tagFaceMesh.setQuadVisible(faceSlot,false);
-  const recOrbSlot=recOrbBatch.alloc();
-  if(recOrbSlot>=0){
-    recOrbBatch.setColor(recOrbSlot,0x0ea5e9);
-    recOrbBatch.setVisible(recOrbSlot,false);
-  }
-  const recPillSlot=badgeAtlas.acquire();
-  if(recPillSlot>=0)badgeMesh.setQuadVisible(recPillSlot,false);
-  const markOrbSlot=recOrbBatch.alloc();
-  if(markOrbSlot>=0){
-    recOrbBatch.setColor(markOrbSlot,0x22d3ee);
-    recOrbBatch.setVisible(markOrbSlot,false);
-  }
-  const markPillSlot=badgeAtlas.acquire();
-  if(markPillSlot>=0)badgeMesh.setQuadVisible(markPillSlot,false);
 
   const entry={
     tagId,edgeMm,theme,
     frameSlot,alertSlot,axesSlot,faceSlot,faceKey:'',
-    recOrbSlot,recPillSlot,recPillKey:'',
-    markOrbSlot,markPillSlot,markPillKey:'',
-    visible:false,faceVisible:false,recOrbVisible:false,markOrbVisible:false,outsidePerimeter:false,lastAlertFenceVer:-1,
-    frameColorHex:theme.hex,recOrbColorHex:0x0ea5e9,markOrbColorHex:0x22d3ee,recOrbScale:1,
-    trailTube:null,uniqueLinearRgb:null,rawLinePositions:null,linePositions:null,lineSpeeds:null,lineColors:null,lineRenderColors:null,lineRadii:null,lineFades:null,lineRoles:null,lineOutside:null,lineBreaks:null,lineSegmentIds:null,lineSeqs:null,lineSeqCounter:0,passAnalysisSeq:-1,passAnalysisMap:null,trailGaps:[],trailSegmentCount:0,pendingTrailBreak:false,lastTrailFenceVer:-1,lineCount:0,
+    visible:false,faceVisible:false,outsidePerimeter:false,lastAlertFenceVer:-1,
+    frameColorHex:theme.hex,
+    trailTube:null,originRailTube:null,originRailOffsetM:0.016,rawOriginDirs:null,originDirs:null,originNormals:null,originRailPositions:null,originCrossovers:null,originRailRadii:null,originRailFades:null,originRailHiddenByFocus:false,uniqueLinearRgb:null,rawLinePositions:null,linePositions:null,lineSpeeds:null,lineColors:null,lineRenderColors:null,lineRadii:null,lineFades:null,lineRoles:null,lineOutside:null,lineBreaks:null,lineSegmentIds:null,lineSeqs:null,lineSeqCounter:0,passAnalysisSeq:-1,passAnalysisMap:null,trailGaps:[],trailSegmentCount:0,pendingTrailBreak:false,lastTrailFenceVer:-1,lineCount:0,
     wakeBuffer:null,wakeTube:null,wakeColors:null,wakeLinearRgb:null,
     dotsMesh:null,dotMat:null,dotColor:null,timeCopyDotColor:null,
     waypoints:[],waypointCount:0,timeCopyCount:0,firstAtMs:null,smoothedSpeedMps:0,hasEverAnnouncedLock:false,
@@ -6277,13 +8273,12 @@ function createMovableTool(tagId,edgeMm){
     errOffsetPos:[0,0,0],errOffsetRot:[0,0,0,1],errDecayTauSec:0.055,
     handCoupled:false,coupledHand:null,coupledStepCount:0,measureModeApplied:false,measureSyncedPose:null,lastCoupledStepAtMs:0,postReleaseBoostUntilMs:0,releaseSpeedMps:0,pendingTrail:createCoupledTrailBuffer(),
     recentPoses:[],recording:false,autoRecording:false,lastRecLineMatrix:null,lastRecFrameMatrix:null,lastRecAtMs:0,lastCommittedPose:null,lastCommittedAtMs:0,
-    markHoldSince:null,markHoldConsumed:false,recHoldSince:null,recHoldConsumed:false,recOrbPosL:[0,0,0],markOrbPosL:[0,0,0],
+    ringHandNear:false,
     hasFenceSample:false,lastFencePosL:[0,0,0],lastInsidePosL:null,lastBreachAtMs:0,
     pillRestState:createTagRestState(),
+    rawRec:createRawRecorder({maxHz:REC_MAX_HZ,maxPoints:REC_MAX_POINTS}),dispAvg:createDisplayAverager({spacingM:REC_SPACING_MM/1000,window:liveAverageWindow()}),
   };
   drawLiveBadge(entry,'settling',false);
-  drawRecOrbPill(entry,false,false);
-  drawMarkOrbPill(entry,false);
   return entry;
 }
 
@@ -6308,22 +8303,30 @@ function syncCurrentPose(entry,matrix,atMs){
 function appendLinePoint(entry,pose,speedMps=0,{isBreak=false,atMs=null}={}){
   if(!pose||pose.length<16)return;
   ensureMovableTrailVisuals(entry);
+  const lineCap=entry.lineCap;
   const cx=pose[12],cy=pose[13],cz=pose[14];
-  const fullRebuild=entry.lineCount>=MAX_LINE_PTS;
+  const fullRebuild=entry.lineCount>=lineCap;
   let idx;
   if(fullRebuild){
-    entry.rawLinePositions.copyWithin(0,3,MAX_LINE_PTS*3);
-    entry.linePositions.copyWithin(0,3,MAX_LINE_PTS*3);
-    entry.lineSpeeds.copyWithin(0,1,MAX_LINE_PTS);
-    entry.lineColors.copyWithin(0,3,MAX_LINE_PTS*3);
-    entry.lineRenderColors.copyWithin(0,3,MAX_LINE_PTS*3);
-    entry.lineRadii.copyWithin(0,1,MAX_LINE_PTS);
-    entry.lineFades.copyWithin(0,1,MAX_LINE_PTS);
-    entry.lineRoles.copyWithin(0,1,MAX_LINE_PTS);
-    entry.lineOutside.copyWithin(0,1,MAX_LINE_PTS);
-    entry.lineBreaks.copyWithin(0,1,MAX_LINE_PTS);
-    entry.lineSegmentIds.copyWithin(0,1,MAX_LINE_PTS);
-    entry.lineSeqs.copyWithin(0,1,MAX_LINE_PTS);
+    entry.rawLinePositions.copyWithin(0,3,lineCap*3);
+    entry.linePositions.copyWithin(0,3,lineCap*3);
+    entry.lineSpeeds.copyWithin(0,1,lineCap);
+    entry.lineColors.copyWithin(0,3,lineCap*3);
+    entry.lineRenderColors.copyWithin(0,3,lineCap*3);
+    entry.lineRadii.copyWithin(0,1,lineCap);
+    entry.lineFades.copyWithin(0,1,lineCap);
+    entry.lineRoles.copyWithin(0,1,lineCap);
+    entry.lineOutside.copyWithin(0,1,lineCap);
+    entry.lineBreaks.copyWithin(0,1,lineCap);
+    entry.lineSegmentIds.copyWithin(0,1,lineCap);
+    entry.lineSeqs.copyWithin(0,1,lineCap);
+    entry.rawOriginDirs.copyWithin(0,3,lineCap*3);
+    entry.originDirs.copyWithin(0,3,lineCap*3);
+    entry.originNormals.copyWithin(0,3,lineCap*3);
+    entry.originRailPositions.copyWithin(0,3,lineCap*3);
+    entry.originCrossovers.copyWithin(0,1,lineCap);
+    entry.originRailRadii.copyWithin(0,1,lineCap);
+    entry.originRailFades.copyWithin(0,1,lineCap);
     entry.lineBreaks[0]=0;
     for(let gi=entry.trailGaps.length-1;gi>=0;gi--){
       const g=entry.trailGaps[gi];
@@ -6333,7 +8336,7 @@ function appendLinePoint(entry,pose,speedMps=0,{isBreak=false,atMs=null}={}){
         entry.trailGaps.splice(gi,1);
       }
     }
-    idx=MAX_LINE_PTS-1;
+    idx=lineCap-1;
   }else{
     idx=entry.lineCount++;
   }
@@ -6345,6 +8348,9 @@ function appendLinePoint(entry,pose,speedMps=0,{isBreak=false,atMs=null}={}){
   entry.lineSeqs[idx]=++entry.lineSeqCounter;
   entry.lineRadii[idx]=PATHLINE_DEFAULTS.lineRadiusM;
   entry.lineFades[idx]=PATHLINE_DEFAULTS.lineOpacity;
+  entry.originCrossovers[idx]=0;
+  entry.originRailRadii[idx]=TRAIL_ORIENTATION_DEFAULTS.railThinRadiusM;
+  entry.originRailFades[idx]=TRAIL_ORIENTATION_DEFAULTS.railNormalFade;
   const ptSpeed=resolvedBreak?0:speedMps;
   const i=idx*3;
   entry.rawLinePositions[i]=cx;entry.rawLinePositions[i+1]=cy;entry.rawLinePositions[i+2]=cz;
@@ -6386,13 +8392,184 @@ function appendLinePoint(entry,pose,speedMps=0,{isBreak=false,atMs=null}={}){
     breakFlags:entry.lineBreaks,
     fromIndex:fullRebuild?0:Math.max(0,entry.lineCount-6),
   });
+  originBasisFromMatrix(pose,entry.rawOriginDirs,i,entry.originNormals,i);
+  const railFrom=fullRebuild?0:Math.max(0,entry.lineCount-6);
+  smoothUnitDirs(entry.rawOriginDirs,entry.originDirs,entry.lineCount,{breakFlags:entry.lineBreaks,fromIndex:railFrom});
+  computeOriginRailPositions(entry.linePositions,entry.originDirs,entry.lineCount,entry.originRailOffsetM,entry.originRailPositions,railFrom);
+  // Side-crossover swells are strictly finalized post-recording in `rederiveEntryTrail` so live recording stays O(1) per appended point.
+  entry.originRailHiddenByFocus=false;
+  if(entry.originRailTube.mesh.material!==originRailNearMat){
+    entry.originRailTube.mesh.material=originRailNearMat;
+    entry.originRailTube.mesh.renderOrder=2;
+  }
+  entry.originRailTube.mesh.visible=trailLineAlpha>0.01;
+  entry.originRailTube.syncFromPositions(entry.originRailPositions,entry.lineCount,{
+    radii:entry.originRailRadii,
+    fades:entry.originRailFades,
+    breakFlags:entry.lineBreaks,
+    fromIndex:railFrom,
+  });
   if(resolvedBreak)addTrailGapVisual(entry,idx);
   entry.lastCommittedPose=pose.slice();
   if(Number.isFinite(atMs))entry.lastCommittedAtMs=atMs;
 }
 
-function recordMovablePathPoint(entry,pose,atMs,{opticalGapMs=null}={}){
+const pendingTrailRederives=new Map();
+let rederiveDeferFrames=0;
+let rederiveIdleRaf=0;
+
+function stepTrailRederiveQueue(){
+  while(pendingTrailRederives.size>0){
+    const [tagId,opts]=pendingTrailRederives.entries().next().value;
+    pendingTrailRederives.delete(tagId);
+    const entry=movableTools.get(tagId);
+    if(!entry?.rawRec||entry.rawRec.length<2)continue;
+    if(isEntryRecording(entry)&&!opts?.allowWhileRecording)continue;
+    rederiveEntryTrail(entry);
+    if(!extraScanActive&&(pinnedPoints.size>0||hoveredWaypoint||hoveredWaypoint2||trailZoomActive())){
+      lastMeasureTrailFocusKey='';
+    }
+    return true;
+  }
+  return false;
+}
+
+function drainTrailRederiveIdle(){
+  rederiveIdleRaf=0;
+  if(session||pendingTrailRederives.size===0)return;
+  stepTrailRederiveQueue();
+  if(pendingTrailRederives.size>0&&typeof requestAnimationFrame==='function'){
+    rederiveIdleRaf=requestAnimationFrame(drainTrailRederiveIdle);
+  }
+}
+
+function enqueueTrailRederive(entry,{allowWhileRecording=false}={}){
+  if(!entry?.rawRec||entry.rawRec.length<2)return false;
+  const prev=pendingTrailRederives.get(entry.tagId);
+  pendingTrailRederives.set(entry.tagId,{
+    allowWhileRecording:Boolean(allowWhileRecording||prev?.allowWhileRecording),
+  });
+  if(!session&&!rederiveIdleRaf&&typeof requestAnimationFrame==='function'){
+    rederiveIdleRaf=requestAnimationFrame(drainTrailRederiveIdle);
+  }
+  return true;
+}
+
+function cancelTrailRederive(tagId){
+  pendingTrailRederives.delete(tagId);
+}
+
+function clearTrailRederiveQueue(){
+  pendingTrailRederives.clear();
+  rederiveDeferFrames=0;
+  if(rederiveIdleRaf&&typeof cancelAnimationFrame==='function'){
+    cancelAnimationFrame(rederiveIdleRaf);
+    rederiveIdleRaf=0;
+  }
+}
+
+function rederiveEntryTrail(entry){
+  if(!entry?.rawRec||entry.rawRec.length<2)return;
+  ensureMovableTrailVisuals(entry);
+  const raw=entry.rawRec.toArrays();
+  const d=deriveTrail(raw,{
+    spacingM:REC_SPACING_MM/1000,pickM:REC_WAYPOINT_MM/1000,
+    mode:REC_SMOOTH_MODE,window:REC_SMOOTH_WINDOW,minCutoffHz:REC_EURO_MIN,beta:REC_EURO_BETA,
+    maxVertices:entry.lineCap,
+  });
+  const n=d.count;
+  if(n<1)return;
+  for(const g of entry.trailGaps)freeTrailGapSlot(g);
+  entry.trailGaps.length=0;
+  const fenceActive=Boolean(perimeterFence?.isActive?.());
+  let seg=1,prevOut=false;
+  entry.lineCount=n;
+  for(let v=0;v<n;v++){
+    const o=v*3;
+    const isBreak=v>0&&d.brk[v]===1;
+    if(isBreak){seg++;prevOut=false;}
+    entry.lineBreaks[v]=isBreak?1:0;
+    entry.lineSegmentIds[v]=seg;
+    entry.lineSeqs[v]=++entry.lineSeqCounter;
+    entry.lineRadii[v]=PATHLINE_DEFAULTS.lineRadiusM;
+    entry.lineFades[v]=PATHLINE_DEFAULTS.lineOpacity;
+    entry.lineRoles[v]=TRAIL_VERTEX_ROLE.NORMAL;
+    entry.rawLinePositions[o]=entry.linePositions[o]=d.pos[o];
+    entry.rawLinePositions[o+1]=entry.linePositions[o+1]=d.pos[o+1];
+    entry.rawLinePositions[o+2]=entry.linePositions[o+2]=d.pos[o+2];
+    originBasisFromQuat(raw.quat,d.rawIdx[v]*4,entry.rawOriginDirs,o,entry.originNormals,o);
+    entry.originRailRadii[v]=TRAIL_ORIENTATION_DEFAULTS.railThinRadiusM;
+    entry.originRailFades[v]=TRAIL_ORIENTATION_DEFAULTS.railNormalFade;
+    entry.lineSpeeds[v]=d.speed[v];
+    writeSampleLinearColor(entry,d.speed[v],entry.lineColors,o);
+    if(fenceActive){
+      _trailOutsidePosBuf[0]=d.pos[o];_trailOutsidePosBuf[1]=d.pos[o+1];_trailOutsidePosBuf[2]=d.pos[o+2];
+      prevOut=perimeterFence.isOutsideXY(_trailOutsidePosBuf,{wasOutside:prevOut}).outside;
+      entry.lineOutside[v]=prevOut?1:0;
+    }else entry.lineOutside[v]=0;
+  }
+  for(let v=2;v<n;v++){
+    if(entry.lineBreaks[v]||entry.lineBreaks[v-1])continue;
+    writeSampleLinearColor(entry,entry.lineSpeeds[v-2]*0.25+entry.lineSpeeds[v-1]*0.50+entry.lineSpeeds[v]*0.25,entry.lineColors,(v-1)*3);
+  }
+  entry.trailSegmentCount=seg;
+  entry.passAnalysisSeq=-1;entry.passAnalysisMap=null;
+  entry.lastTrailFenceVer=perimeterFence?.version?.()??-1;
+  entry.trailTube.syncFromPositions(entry.linePositions,n,{
+    radii:entry.lineRadii,colors:entry.lineColors,outsideFlags:entry.lineOutside,fades:entry.lineFades,breakFlags:entry.lineBreaks,fromIndex:0,
+  });
+  smoothUnitDirs(entry.rawOriginDirs,entry.originDirs,n,{breakFlags:entry.lineBreaks,fromIndex:0});
+  computeOriginRailPositions(entry.linePositions,entry.originDirs,n,entry.originRailOffsetM,entry.originRailPositions,0);
+  entry._crossoverCount=computeSideCrossovers(entry.linePositions,entry.originDirs,n,{
+    breakFlags:entry.lineBreaks,outWeights:entry.originCrossovers,
+  });
+  syncEntryOriginRailStyle(entry,null);
+  for(let v=1;v<n;v++)if(entry.lineBreaks[v])addTrailGapVisual(entry,v);
+  const lastRaw=d.rawIdx[n-1];
+  const lastPose=composeRigid([d.pos[(n-1)*3],d.pos[(n-1)*3+1],d.pos[(n-1)*3+2]],[raw.quat[lastRaw*4],raw.quat[lastRaw*4+1],raw.quat[lastRaw*4+2],raw.quat[lastRaw*4+3]]);
+  entry.lastCommittedPose=lastPose;entry.lastCommittedAtMs=d.t[n-1];
+  if(isEntryRecording(entry)){
+    entry.lastRecLineMatrix=lastPose.slice();entry.lastRecFrameMatrix=lastPose.slice();entry.lastRecAtMs=d.t[n-1];
+    entry.dispAvg.seed(lastPose);entry.euro=null;
+  }
+  // Pick points: keep pinned points and time copies, re-place the rest from the derived trail.
+  const keep=entry.waypoints.filter(w=>w.isTimeCopy||pinnedPoints.has(waypointIdKey(w)));
+  entry.waypoints=keep;
+  if(entry.dotsMesh){
+    for(let i=0;i<keep.length;i++){
+      const w=keep[i];
+      const r=w.isSegmentStart?0:(w.isTimeCopy?PATHLINE_DEFAULTS.timeCopyDotRadiusM:PATHLINE_DEFAULTS.waypointDotRadiusM);
+      _tmpMat4.makeScale(r,r,r).setPosition(w.centerL[0],w.centerL[1],w.centerL[2]);
+      entry.dotsMesh.setMatrixAt(i,_tmpMat4);
+      entry.dotsMesh.setColorAt(i,waypointDotColorFor(entry,w));
+    }
+    entry.dotsMesh.count=keep.length;
+    if(keep.length>0){
+      markAttributeRange(entry.dotsMesh.instanceMatrix,0,keep.length*16);
+      if(entry.dotsMesh.instanceColor)markAttributeRange(entry.dotsMesh.instanceColor,0,keep.length*3);
+    }
+  }
+  const savedLastMatrix=entry.lastMatrix,savedLastAt=entry.lastAt,savedDiag=diagnostics;
+  diagnostics=null; // do not flood the event log with re-placed points
+  const wps=d.waypoints.slice(-Math.max(0,MAX_TRAIL_WAYPOINTS-keep.length));
+  for(const w of wps){
+    const o=w.vertex*3,rq=w.rawIdx*4;
+    const m=composeRigid([d.pos[o],d.pos[o+1],d.pos[o+2]],[raw.quat[rq],raw.quat[rq+1],raw.quat[rq+2],raw.quat[rq+3]]);
+    const wp=stampMovableWaypoint(entry.tagId,entry.edgeMm,m,d.t[w.vertex],{silent:true,skipLine:true,speedMps:d.speed[w.vertex],isSegmentStart:w.segmentStart});
+    wp.lineSeq=entry.lineSeqs[w.vertex];
+    wp.segmentIndex=entry.lineSegmentIds[w.vertex];
+  }
+  diagnostics=savedDiag;
+  entry.lastMatrix=savedLastMatrix;entry.lastAt=savedLastAt;
+}
+
+function recordMovablePathPoint(entry,pose,atMs,{opticalGapMs=null,fusedRaw=false}={}){
   if(!isEntryRecording(entry)||!pose)return;
+  if(fusedRaw&&pose.length>=16){
+    const fq=matToQuat(pose);
+    pushRawDot(pose[12],pose[13],pose[14],0xfacc15); // predicted/fused points are drawn yellow
+    entry.rawRec.push({t:atMs,pos:[pose[12],pose[13],pose[14]],quat:[fq[0],fq[1],fq[2],fq[3]],source:REC_SOURCE.fused});
+  }
   if(entry.lineCount>0&&entry.lastCommittedPose){
     const gap=shouldStartNewTrailSegment({
       prevPose:entry.lastCommittedPose,
@@ -6406,6 +8583,9 @@ function recordMovablePathPoint(entry,pose,atMs,{opticalGapMs=null}={}){
       entry.lastRecLineMatrix=pose.slice();
       entry.lastRecFrameMatrix=pose.slice();
       entry.lastRecAtMs=atMs;
+      entry.dispAvg.seed(pose);
+      entry.euro=null;
+      entry.rawRec.markBreakLast();
       appendLinePoint(entry,pose,0,{isBreak:true,atMs});
       stampMovableWaypoint(entry.tagId,entry.edgeMm,pose,atMs,{silent:true,skipLine:true,speedMps:0,isSegmentStart:true});
       pushDiagEvent({
@@ -6435,9 +8615,26 @@ function recordMovablePathPoint(entry,pose,atMs,{opticalGapMs=null}={}){
     entry.lastRecFrameMatrix=pose.slice();
     entry.lastRecAtMs=atMs;
     entry.smoothedSpeedMps=0;
+    entry.dispAvg.reset();
     return;
   }
-  if(!entry.lastRecLineMatrix||linePosMm>=14){
+  // Display thinning: average the raw stream, emit one point per REC_SPACING_MM of travel.
+  if(!entry.dispAvg.hasEmitted&&entry.lastRecLineMatrix)entry.dispAvg.seed(entry.lastRecLineMatrix);
+  if(REC_SMOOTH_MODE==='euro'){
+    if(!entry.euro)entry.euro=createOneEuro({minCutoffHz:REC_EURO_MIN,beta:REC_EURO_BETA});
+    const ef=entry.euro.filter(pose[12],pose[13],pose[14],atMs/1000);
+    const fp=Array.from(pose);fp[12]=ef[0];fp[13]=ef[1];fp[14]=ef[2];
+    pose=fp;
+  }
+  const avgPose=entry.dispAvg.feed(pose);
+  if(avgPose){
+    pose=avgPose;
+    if(entry.lastRecLineMatrix){
+      const dl2=rigidVector(product(inverse(entry.lastRecLineMatrix),pose));
+      linePosMm=Math.hypot(...dl2.slice(3))*1000;
+    }
+  }
+  if(avgPose&&(!entry.lastRecLineMatrix||linePosMm>=REC_SPACING_MM*0.5)){
     let speedMps=0;
     if(entry.lastRecLineMatrix){
       const dtSec=(entry.lastRecAtMs>0&&atMs>entry.lastRecAtMs)?(atMs-entry.lastRecAtMs)/1000:0;
@@ -6458,7 +8655,7 @@ function recordMovablePathPoint(entry,pose,atMs,{opticalGapMs=null}={}){
       framePosMm=Math.hypot(...df.slice(3))*1000;
       frameAngDeg=Math.hypot(...df.slice(0,3))*180/Math.PI;
     }
-    if(!entry.lastRecFrameMatrix||framePosMm>=48||(framePosMm>=18&&frameAngDeg>=28)){
+    if(!entry.lastRecFrameMatrix||framePosMm>=REC_WAYPOINT_MM||(framePosMm>=REC_WAYPOINT_MM*0.375&&frameAngDeg>=28)){
       entry.lastRecFrameMatrix=pose.slice();
       stampMovableWaypoint(entry.tagId,entry.edgeMm,pose,atMs,{silent:true,skipLine:true,speedMps});
     }
@@ -6515,6 +8712,12 @@ function updateLiveMovablePreview(tagId,edgeMm,lFromTag,atMs,{confidence=1,targe
   const opticalGapMs=prevAcceptedOpticalAt>0?Math.max(0,atMs-prevAcceptedOpticalAt):0;
   entry.lastAt=atMs;
   entry.lastOpticalAtMs=atMs;
+  if(isEntryRecording(entry)&&lFromTag?.length>=16){
+    // Raw optical observation, before gates, fusion or smoothing.
+    const q=matToQuat(lFromTag);
+    pushRawDot(lFromTag[12],lFromTag[13],lFromTag[14],entry.theme.hex);
+    entry.rawRec.push({t:atMs,pos:[lFromTag[12],lFromTag[13],lFromTag[14]],quat:[q[0],q[1],q[2],q[3]],detectHz:lastRates.detectHz??NaN,cameraHz:lastRates.cameraHz??NaN});
+  }
   if(Number.isFinite(targetXrTimeMs))entry.lastOpticalXrTimeMs=targetXrTimeMs;
   entry.lastApparentEdgePx=apparentEdgePx;
   entry.lastOpticalRmsPx=rmsPx;
@@ -6603,7 +8806,7 @@ function updateLiveMovablePreview(tagId,edgeMm,lFromTag,atMs,{confidence=1,targe
           const fused=fuseCommittedTrailSegment(confirmed,lFromTag,{blendWeight:0.45,maxStepCorrectionM:0.035});
           for(let i=0;i<fused.length;i++){
             const pt=fused[i];
-            recordMovablePathPoint(entry,pt.pose,Math.max(entry.lastRecAtMs||0,pt.atMs),{opticalGapMs:i===0?opticalGapMs:0});
+            recordMovablePathPoint(entry,pt.pose,Math.max(entry.lastRecAtMs||0,pt.atMs),{opticalGapMs:i===0?opticalGapMs:0,fusedRaw:true});
           }
         }else{
           const blended=(entry.lastRecLineMatrix&&Math.hypot(lFromTag[12]-entry.lastRecLineMatrix[12],lFromTag[13]-entry.lastRecLineMatrix[13],lFromTag[14]-entry.lastRecLineMatrix[14])<=0.045)
@@ -6616,7 +8819,7 @@ function updateLiveMovablePreview(tagId,edgeMm,lFromTag,atMs,{confidence=1,targe
         const distM=entry.lastRecLineMatrix
           ?Math.hypot(lFromTag[12]-entry.lastRecLineMatrix[12],lFromTag[13]-entry.lastRecLineMatrix[13],lFromTag[14]-entry.lastRecLineMatrix[14])
           :Infinity;
-        if(distM>=0.018){
+        if(distM>=REC_COUPLED_FEED_M){
           recordMovablePathPoint(entry,lFromTag,Math.max(entry.lastRecAtMs||0,atMs),{opticalGapMs});
         }else if(entry.pendingTrailBreak){
           entry.pendingTrailBreak=false;
@@ -6633,11 +8836,14 @@ function updateLiveMovablePreview(tagId,edgeMm,lFromTag,atMs,{confidence=1,targe
     }
     return;
   }
-  if(conf>=0.30)entry.lastOpticalMatrix=lFromTag.slice();
+  const justReleasedCoupling=coupRes.event==='released';
+  const cleanCarriedTrack=(isEntryRecording(entry)||entry.lockState==='moving')&&!softFallback&&(!Number.isFinite(rmsPx)||rmsPx<=1.8)&&apparentEdgePx>=12;
+  const minMovingConf=cleanCarriedTrack?0.05:0.30;
+  if(conf>=minMovingConf)entry.lastOpticalMatrix=lFromTag.slice();
 
   // --- STATE 1: SETTLING -> auto-anchor after 2-3 consistent frames (posSpread <= 18 mm, angSpread <= 10 deg) ---
   if(entry.lockState==='settling'){
-    if(isEntryRecording(entry)&&conf>=0.35){
+    if(isEntryRecording(entry)&&conf>=Math.min(0.35,minMovingConf)){
       entry.lockState='moving';
       entry.lockedSinceMs=0;
       entry.settleSamples=[];
@@ -6722,7 +8928,7 @@ function updateLiveMovablePreview(tagId,edgeMm,lFromTag,atMs,{confidence=1,targe
     const stillAngDeg=(inFocus&&conf>=0.45)?8:12;
 
     // While actively recording, prioritize responsiveness immediately on motion.
-    if(isEntryRecording(entry)&&(posMm>=8||angDeg>=6)&&conf>=0.40){
+    if(isEntryRecording(entry)&&(posMm>=8||angDeg>=6)&&conf>=Math.min(0.40,minMovingConf)){
       entry.lockState='moving';
       entry.lockedSinceMs=0;
       entry.relocPending=null;
@@ -6854,7 +9060,7 @@ function updateLiveMovablePreview(tagId,edgeMm,lFromTag,atMs,{confidence=1,targe
   }
 
   // --- STATE 3: MOVING -> 90 Hz error-decayed predictive follow + velocity-scaled spike/flip guard + ~450 ms stillness re-lock ---
-  if(!entry.handCoupled&&conf<0.30)return;
+  if(!entry.handCoupled&&conf<minMovingConf)return;
   const skipJumpGuard=entry.skipNextJumpGuardUntilMs>0&&atMs<=entry.skipNextJumpGuardUntilMs;
   if(entry.lastMatrix&&!entry.handCoupled&&!skipJumpGuard){
     const guard=evaluateCarriedJumpGuard({
@@ -6873,28 +9079,32 @@ function updateLiveMovablePreview(tagId,edgeMm,lFromTag,atMs,{confidence=1,targe
   entry.skipNextJumpGuardUntilMs=0;
   entry.lastAcceptedOpticalAtMs=atMs;
 
-  const nextPose=(conf>=0.35||!entry.targetMatrix)?lFromTag.slice():blendRigid(entry.targetMatrix,lFromTag,conf);
+  const nextPose=(conf>=0.35||!entry.targetMatrix)
+    ?lFromTag.slice()
+    :blendRigid(entry.targetMatrix,lFromTag,cleanCarriedTrack?0.78:conf);
   entry.lastMatrix=nextPose.slice();
   entry.targetMatrix=nextPose.slice();
-  if(!entry.handCoupled&&Number.isFinite(targetXrTimeMs)){
-    const vel=tagPredictor.observe(tagId,lFromTag,targetXrTimeMs);
-    if(vel){
-      entry.lastSpeedMps=vel.speedMps;
-      if(vel.speedMps>0.01)perfTracker.recordTagSpeed(vel.speedMps,false);
+  if(!justReleasedCoupling){
+    if(!entry.handCoupled&&Number.isFinite(targetXrTimeMs)){
+      const vel=tagPredictor.observe(tagId,lFromTag,targetXrTimeMs);
+      if(vel){
+        entry.lastSpeedMps=vel.speedMps;
+        if(vel.speedMps>0.01)perfTracker.recordTagSpeed(vel.speedMps,false);
+      }
     }
-  }
-  if(!devDisplayPredEnabled){
-    entry.displayMatrix=nextPose.slice();
-    resetDisplayErrorOffset(entry);
-  }else{
-    const dispRefT=entry.displayMatrix?(prevXrTime??lastXrTime):lastXrTime;
-    const newPred=predictDisplayTagPose(tagId,dispRefT)||nextPose;
-    if(entry.displayMatrix)captureDisplayErrorOffset(entry,newPred,0.048);
-    else{entry.displayMatrix=newPred.slice();resetDisplayErrorOffset(entry);}
+    if(!devDisplayPredEnabled){
+      entry.displayMatrix=nextPose.slice();
+      resetDisplayErrorOffset(entry);
+    }else{
+      const dispRefT=entry.displayMatrix?(prevXrTime??lastXrTime):lastXrTime;
+      const newPred=predictDisplayTagPose(tagId,dispRefT)||nextPose;
+      if(entry.displayMatrix)captureDisplayErrorOffset(entry,newPred,0.048);
+      else{entry.displayMatrix=newPred.slice();resetDisplayErrorOffset(entry);}
+    }
   }
 
   // Rolling pre-touch pose ring buffer.
-  if(conf>=0.30){
+  if(conf>=minMovingConf){
     entry.recentPoses.push({atMs,matrix:nextPose.slice()});
     while(entry.recentPoses.length>5||(entry.recentPoses.length>1&&atMs-entry.recentPoses[0].atMs>1200)){
       entry.recentPoses.shift();
@@ -7023,15 +9233,13 @@ function setTagRecording(entry,active,now){
   entry.recording=active;
   if(active){
     entry.autoRecording=false;
+    cancelTrailRederive(entry.tagId);
     clearMovableWake(entry);
   }
   entry.pendingTrail.discard();
   entry.frameColorHex=active?0xef4444:entry.theme.hex;
   frameBatch.setColor(entry.frameSlot,entry.frameColorHex);
   drawLiveBadge(entry,active?'rec':entry.lockState,entry.handCoupled);
-  drawRecOrbPill(entry,active,false);
-  entry.recOrbColorHex=active?0xef4444:0x0ea5e9;
-  recOrbBatch.setColor(entry.recOrbSlot,entry.recOrbColorHex);
   if(active){
     entry.smoothedSpeedMps=0;
     const startPose=(entry.handCoupled&&entry.lastOpticalMatrix)?entry.lastOpticalMatrix.slice():getPreTouchPose(entry,now);
@@ -7048,6 +9256,7 @@ function setTagRecording(entry,active,now){
     entry.lastRecFrameMatrix=null;
     entry.lastRecAtMs=0;
     if(entry.lineCount>0)entry.pendingTrailBreak=true;
+    enqueueTrailRederive(entry); // staggered post-recording curve smoothing + side-crossovers
     if(entry.displayMatrix){
       const flashPos=root.visible?lPointToWorld(root.matrix.elements,entry.displayMatrix[12],entry.displayMatrix[13],entry.displayMatrix[14]):null;
       if(flashPos)triggerPinFlash(flashPos,'#22c55e','■');
@@ -7060,6 +9269,7 @@ function setTagRecording(entry,active,now){
 function activateAutoRecording(entry,startPose,now,{opticalGapMs=null}={}){
   if(!entry||entry.recording||entry.autoRecording)return;
   entry.autoRecording=true;
+  cancelTrailRederive(entry.tagId);
   clearMovableWake(entry);
   entry.pendingTrail.discard();
   entry.smoothedSpeedMps=0;
@@ -7086,6 +9296,7 @@ function deactivateAutoRecording(entry,finalPose,now){
   entry.pendingTrail.discard();
   entry.smoothedSpeedMps=0;
   entry.lastRecAtMs=0;
+  if(!entry.recording)enqueueTrailRederive(entry);
   if(!entry.recording){
     entry.frameColorHex=entry.theme.hex;
     frameBatch.setColor(entry.frameSlot,entry.frameColorHex);
@@ -7096,9 +9307,11 @@ function deactivateAutoRecording(entry,finalPose,now){
 async function setRecordAllActive(active,{silent=false}={}){
   const next=Boolean(active);
   if(next&&(anchor.phase()!=='tracking'&&anchor.phase()!=='created'))return;
+  let switchedToScan=false;
   if(next&&!extraScanActive){
     await toggleExtraScan();
     if(!extraScanActive)return;
+    switchedToScan=true; // the mode switch already played its tick: no second one for REC ALL
   }
   const now=performance.now();
   if(recordAllActive===next){
@@ -7120,7 +9333,7 @@ async function setRecordAllActive(active,{silent=false}={}){
       }
     }
     if(!silent){
-      playModeTick('scan');
+      if(!switchedToScan)playModeTick('scan');
       showHudToast(activeMoves>0?`● REC ALL ON (${activeMoves} MOVING)`:'● REC ALL ARMED (RUHEZONE)','#ef4444',1800);
     }
     pushDiagEvent({type:'rec-all-enabled',activeMoves,atPerformanceMs:now});
@@ -7241,7 +9454,7 @@ function stepLiveTagSmoothing(now,dtSec,xrTimeMs=null){
       syncMovableTrailOutsideFlags(entry);
     }
     if(!extraScanActive){
-      // MEASURE mode (90 FPS): keep every locked tag anchored & visible at its static currentPose so it can be hovered/pinned immediately.
+      // MEASURE mode (90 Hz render): keep every locked tag anchored & visible at its static currentPose so it can be hovered/pinned immediately.
       const needsModeSync=!entry.measureModeApplied||entry.measureSyncedPose!==entry.currentPose;
       if(needsModeSync){
         entry.handCoupled=false;entry.coupledHand=null;
@@ -7267,14 +9480,7 @@ function stepLiveTagSmoothing(now,dtSec,xrTimeMs=null){
           axesBatch.setVisible(entry.axesSlot,false);
           tagFaceMesh.setQuadVisible(entry.faceSlot,false);
         }
-        entry.recOrbVisible=false;
-        recOrbBatch.setVisible(entry.recOrbSlot,false);
-        badgeMesh.setQuadVisible(entry.recPillSlot,false);
-        entry.markOrbVisible=false;
-        recOrbBatch.setVisible(entry.markOrbSlot,false);
-        badgeMesh.setQuadVisible(entry.markPillSlot,false);
-        entry.markHoldSince=null;entry.markHoldConsumed=false;
-        entry.recHoldSince=null;entry.recHoldConsumed=false;
+        entry.ringHandNear=false;
         entry.measureSyncedPose=entry.currentPose;
         entry.measureModeApplied=true;
       }
@@ -7300,10 +9506,15 @@ function stepLiveTagSmoothing(now,dtSec,xrTimeMs=null){
       entry.pendingTrail.discard();
       entry.pendingJump=null;
       entry.skipNextJumpGuardUntilMs=now+900;
-      if(pred.reason==='optical-timeout'||pred.reason==='unconfirmed-drift'){
+      const freshOpticalForRelease=entry.lastOpticalAtMs>0&&(now-entry.lastOpticalAtMs)<TRAIL_GAP_DEFAULTS.minGapMs;
+      if((pred.reason==='optical-timeout'||pred.reason==='unconfirmed-drift')&&!freshOpticalForRelease){
         if(entry.lineCount>0)entry.pendingTrailBreak=true;
       }
-      const smoothRelease=pred.reason==='pinch-opened'||pred.reason==='hand-pulled-away'||pred.reason==='optical-disagreement';
+      const smoothRelease=
+        pred.reason==='pinch-opened'||
+        pred.reason==='hand-pulled-away'||
+        pred.reason==='optical-disagreement'||
+        ((pred.reason==='hand-tracking-lost'||pred.reason==='hand-frame-changed')&&freshOpticalForRelease);
       if(smoothRelease){
         const relRefT=entry.displayMatrix?(prevXrTime??xrTimeMs):xrTimeMs;
         const handoverBase=predictDisplayTagPose(entry.tagId,relRefT)||entry.targetMatrix||entry.displayMatrix;
@@ -7377,13 +9588,21 @@ function stepLiveTagSmoothing(now,dtSec,xrTimeMs=null){
       }
     }
 
-    // Live SCAN visuals render ONLY while physically tracked (optically fresh or actively hand-coupled) — no "last seen" ghosts in mid-air.
+    // Live SCAN visuals render while optically fresh, hand-coupled, or temporarily frozen under an interacting finger/open Ring Menu.
     const liveDropoutMs=isEntryRecording(entry)?1200:950;
     const opticallyFresh=entry.lastOpticalAtMs>0&&(now-entry.lastOpticalAtMs)<liveDropoutMs;
-    const alive=Boolean(entry.displayMatrix)&&(isCoupled||opticallyFresh);
+    const occlusionHeld=shouldHoldTagDuringOcclusion({
+      nowMs:now,
+      lastOpticalAtMs:entry.lastOpticalAtMs,
+      hasHandNear:Boolean(entry.ringHandNear),
+      ringOpenForTag:tagRingState.open&&tagRingState.tagId===entry.tagId,
+    });
+    const alive=Boolean(entry.displayMatrix)&&(isCoupled||opticallyFresh||occlusionHeld);
     entry.visible=alive;
     entry.faceVisible=alive;
     if(!alive){
+      if(tagRingState.open&&tagRingState.tagId===entry.tagId)hideTagRingMenu();
+      entry.ringHandNear=false;
       if(entry.autoRecording){
         deactivateAutoRecording(entry,entry.lastOpticalMatrix||entry.displayMatrix,now);
         entry.lastRecLineMatrix=null;
@@ -7404,14 +9623,6 @@ function stepLiveTagSmoothing(now,dtSec,xrTimeMs=null){
       frameBatch.setVisible(entry.frameSlot,false);
       axesBatch.setVisible(entry.axesSlot,false);
       tagFaceMesh.setQuadVisible(entry.faceSlot,false);
-      entry.recOrbVisible=false;
-      recOrbBatch.setVisible(entry.recOrbSlot,false);
-      badgeMesh.setQuadVisible(entry.recPillSlot,false);
-      entry.markOrbVisible=false;
-      recOrbBatch.setVisible(entry.markOrbSlot,false);
-      badgeMesh.setQuadVisible(entry.markPillSlot,false);
-      entry.markHoldSince=null;entry.markHoldConsumed=false;
-      entry.recHoldSince=null;entry.recHoldConsumed=false;
       if(entry.lockState==='moving')tagPredictor.noteLoss(entry.tagId);
       if(entry.lockState!=='settling'||entry.lockedMatrix||entry.displayMatrix||entry.currentPose){
         tagPredictor.reset(entry.tagId);
@@ -7479,196 +9690,439 @@ function stepLiveTagSmoothing(now,dtSec,xrTimeMs=null){
       speedMps:entry.lastSpeedMps,
     });
 
-    // Brief green confirmation flash right after locking into place.
+    // Brief green confirmation flash right after locking into place; subtle cyan highlight on the single hovered tag.
     const flashing=now<entry.lockFlashUntilMs;
-    const desiredHex=isEntryRecording(entry)?0xef4444:(flashing?0x4ade80:entry.theme.hex);
+    const isRingFocused=(tagRingState.open&&tagRingState.tagId===entry.tagId)||(!tagRingState.open&&tagRingState.hoveredTagId===entry.tagId);
+    const desiredHex=isEntryRecording(entry)?0xef4444:(flashing?0x4ade80:(isRingFocused?0x22d3ee:entry.theme.hex));
     if(entry.frameColorHex!==desiredHex){
       entry.frameColorHex=desiredHex;
       frameBatch.setColor(entry.frameSlot,desiredHex);
-    }
-
-    if(entry.recording){
-      entry.recOrbScale=1+0.10*Math.sin(now*0.012);
     }
   }
   flushFenceFxUniforms(now,dt);
 }
 
+function getTagCarryingHand(entry){
+  if(entry.handCoupled&&entry.coupledHand)return entry.coupledHand;
+  if(tagHandCoupler.isHandCarrying('left',entry.tagId))return 'left';
+  if(tagHandCoupler.isHandCarrying('right',entry.tagId))return 'right';
+  return null;
+}
+
+function enrichProbesForTagMenu(probes,invWorld){
+  const out=[];
+  for(const pr of probes){
+    if(pr.kind!=='hand'||!pr.input?.getJoint){
+      out.push({...pr,pointingEligible:true,wristPosL:null});
+      continue;
+    }
+    const jPos=(name)=>{
+      const jp=pr.input.getJoint(name);
+      if(!jp)return null;
+      const p=jp.transform.position;
+      return [p.x,p.y,p.z];
+    };
+    const wristW=jPos('wrist');
+    const joints={
+      wrist:wristW,
+      indexProximal:jPos('index-finger-phalanx-proximal'),
+      indexTip:jPos('index-finger-tip'),
+      thumbTip:jPos('thumb-tip'),
+      middleTip:jPos('middle-finger-tip'),
+    };
+    const pointingEligible=isHandPointingForMenu(joints);
+    const wristPosL=(wristW&&invWorld)?worldPointToL(invWorld,wristW[0],wristW[1],wristW[2]):null;
+    out.push({...pr,pointingEligible,wristPosL});
+  }
+  return out;
+}
+
 function updateLiveTagTouch(frameInputs,world,pose,now){
   liveTouchLoaderActive=false;
-  if(!extraScanActive||!world||!session||!space||movableTools.size===0)return;
+  if(!extraScanActive||!world||!session||!space||movableTools.size===0){
+    if(tagRingState.mode==='scan'&&(tagRingState.open||tagRingMesh.visible))hideTagRingMenu();
+    hideTagTriggerDots();
+    tagRingState.hoveredTagId=null;
+    return;
+  }
   const upL=frameInputs.viewerUpL;
   const rightL=frameInputs.viewerRightL;
   const viewerPosL=frameInputs.viewerPosL;
-  const probes=frameInputs.getProbesL();
+  const probes=enrichProbesForTagMenu(frameInputs.getProbesL(),frameInputs.invWorld);
 
-  const REC_START_HOLD_MS=650;
-  const REC_STOP_HOLD_MS=350;
-  const MARK_HOLD_MS=400;
+  const candidates=[];
+  const restByTag=new Map();
+  const carryByTag=new Map();
+  const suppressedByTag=new Map();
+  let triggerDotCount=0;
+
+  // First pass: collect which hands are actively carrying any tag (for sheet-level suppression).
+  const carriedPositionsByHand={left:[],right:[]};
+  for(const entry of movableTools.values()){
+    if(!entry.visible||!entry.displayMatrix)continue;
+    const carryingHand=getTagCarryingHand(entry);
+    carryByTag.set(entry.tagId,carryingHand);
+    if(carryingHand&&carriedPositionsByHand[carryingHand]){
+      const m=entry.displayMatrix;
+      carriedPositionsByHand[carryingHand].push([m[12],m[13],m[14]]);
+    }
+  }
 
   for(const entry of movableTools.values()){
     if(!entry.visible||!entry.displayMatrix){
       resetTagRestState(entry.pillRestState);
+      entry.ringHandNear=false;
       continue;
     }
-    const wasOpen=Boolean(entry.recOrbVisible||entry.markOrbVisible);
-    const holding=entry.recHoldSince!=null||entry.markHoldSince!=null;
+    const isOpenOnThis=tagRingState.open&&tagRingState.tagId===entry.tagId;
     const rest=updateTagRestState(entry.pillRestState,entry.displayMatrix,now,{
       handCoupled:entry.handCoupled,
-      pillsOpen:wasOpen||holding,
+      pillsOpen:isOpenOnThis,
     });
+    restByTag.set(entry.tagId,rest);
+
     const tx=entry.displayMatrix[12],ty=entry.displayMatrix[13],tz=entry.displayMatrix[14];
-    // Both [● REC] and [⏱ MARK] sit side-by-side below the tag (or in front of flat tabletop tags toward the viewer)
-    // so the approaching hand never occludes the camera-to-tag line of sight. Active recording centers [■ STOP] below.
-    const {zoneCenterL,recPosL,markPosL}=computeTagActionPillLayout({
-      tagMatrix:entry.displayMatrix,
+    const suppressedHands=new Set();
+    const directCarry=carryByTag.get(entry.tagId);
+    if(directCarry)suppressedHands.add(directCarry);
+
+    // Sheet-level suppression: if a hand carries ANY sibling tag within 26 cm, suppress that hand here too.
+    for(const hand of ['left','right']){
+      if(suppressedHands.has(hand))continue;
+      for(const cp of carriedPositionsByHand[hand]){
+        if(Math.hypot(tx-cp[0],ty-cp[1],tz-cp[2])<=TAG_RING_MENU_DEFAULTS.sheetCarryRadiusM){
+          suppressedHands.add(hand);
+          break;
+        }
+      }
+    }
+    // Holding-wrist guard: if a hand's wrist is right next to the tag (< 9 cm) and closer than its fingertip,
+    // it's holding the sheet/object underneath rather than pointing at it.
+    for(const pr of probes){
+      if(pr.kind!=='hand'||!pr.wristPosL||suppressedHands.has(pr.handedness))continue;
+      const dWrist=Math.hypot(tx-pr.wristPosL[0],ty-pr.wristPosL[1],tz-pr.wristPosL[2]);
+      const dTip=Math.hypot(tx-pr.pos[0],ty-pr.pos[1],tz-pr.pos[2]);
+      if(dWrist<0.09&&dWrist<dTip)suppressedHands.add(pr.handedness);
+    }
+    suppressedByTag.set(entry.tagId,suppressedHands);
+
+    // Pause optical dropout ONLY while an eligible hand is near the focused/open tag.
+    let nearOcclusion=false;
+    if(isOpenOnThis||(rest.isResting&&tagRingState.hoveredTagId===entry.tagId)){
+      for(const pr of probes){
+        if(!pr.pointingEligible)continue;
+        if(pr.kind==='hand'&&suppressedHands.has(pr.handedness))continue;
+        const d=Math.hypot(tx-pr.pos[0],ty-pr.pos[1],tz-pr.pos[2]);
+        if(d<=TAG_RING_MENU_DEFAULTS.occlusionHoldDistM){nearOcclusion=true;break;}
+      }
+    }
+    entry.ringHandNear=nearOcclusion;
+
+    const effectiveCarry=directCarry||(suppressedHands.has('right')?'right':(suppressedHands.has('left')?'left':null));
+    let pointerHintHand=null;
+    if(!effectiveCarry){
+      let bestHandD=0.18;
+      for(const pr of probes){
+        if(!pr.pointingEligible||pr.kind!=='hand')continue;
+        const dp=Math.hypot(tx-pr.pos[0],ty-pr.pos[1],tz-pr.pos[2]);
+        if(dp<bestHandD){bestHandD=dp;pointerHintHand=pr.handedness;}
+      }
+    }
+    const tagSideSign=resolveMenuQuadrantSide({pointerHand:pointerHintHand,carryingHand:effectiveCarry});
+    const trigger=computeTagMenuTrigger({
+      tagCenterL:[tx,ty,tz],
       edgeMm:entry.edgeMm,
       viewerPosL,
       viewerRightL:rightL,
       viewerUpL:upL,
-      recording:entry.recording,
+      sideSign:tagSideSign,
     });
-    const [zx,zy,zz]=zoneCenterL;
-    const [ox,oy,oz]=recPosL;
-    const [mx,my,mz]=markPosL;
-    entry.recOrbPosL=recPosL;
-    entry.markOrbPosL=markPosL;
 
-    let minTagDist=Infinity,minZoneDist=Infinity,minOrbDist=Infinity,minMarkDist=Infinity;
-    if(rest.isResting){
-      for(const pr of probes){
-        // Never let the hand currently carrying this tag open or trigger pills for itself;
-        // the opposite hand can open pills once the carrying hand holds the tag steady for >= 500 ms.
-        const carryingThis=pr.kind==='hand'&&(
-          tagHandCoupler.isHandCarrying(pr.handedness,entry.tagId)||
-          (entry.handCoupled&&entry.coupledHand===pr.handedness)
-        );
-        if(carryingThis)continue;
-        const dt=Math.hypot(tx-pr.pos[0],ty-pr.pos[1],tz-pr.pos[2]);
-        if(dt<minTagDist)minTagDist=dt;
-        const dz=Math.hypot(zx-pr.pos[0],zy-pr.pos[1],zz-pr.pos[2]);
-        if(dz<minZoneDist)minZoneDist=dz;
-        const doOrb=Math.hypot(ox-pr.pos[0],oy-pr.pos[1],oz-pr.pos[2]);
-        if(doOrb<minOrbDist)minOrbDist=doOrb;
-        const doMark=Math.hypot(mx-pr.pos[0],my-pr.pos[1],mz-pr.pos[2]);
-        if(doMark<minMarkDist)minMarkDist=doMark;
-        const nearest=recordAllActive
-          ?(entry.recording?Infinity:Math.min(dz,doMark))
-          :(entry.recording?Math.min(dz,doOrb):Math.min(dz,doOrb,doMark));
-        recordProbeProximity(pr.probeId,nearest);
-      }
+    if(rest.isResting&&triggerDotCount<MAX_TAG_TRIGGER_DOTS){
+      const glow=isOpenOnThis
+        ?1.0
+        :computeTagTriggerGlow(trigger,probes,{suppressedHands,carryingHand:effectiveCarry});
+      const tp=trigger.posL,sr=trigger.screenRight,su=trigger.screenUp,te=trigger.toEye;
+      const dotR=0.0024+glow*0.0018;
+      const haloR=0.0046+glow*0.0038;
+      _trigMat.set(
+        dotR,0,0,tp[0],
+        0,dotR,0,tp[1],
+        0,0,dotR,tp[2],
+        0,0,0,1,
+      );
+      tagTriggerDotMesh.setMatrixAt(triggerDotCount,_trigMat);
+      _trigColor.copy(_trigIdleDotCol).lerp(_trigHotDotCol,glow*0.85);
+      tagTriggerDotMesh.setColorAt(triggerDotCount,_trigColor);
+
+      _trigMat.set(
+        sr[0]*haloR,su[0]*haloR,te[0]*haloR,tp[0],
+        sr[1]*haloR,su[1]*haloR,te[1]*haloR,tp[1],
+        sr[2]*haloR,su[2]*haloR,te[2]*haloR,tp[2],
+        0,0,0,1,
+      );
+      tagTriggerHaloMesh.setMatrixAt(triggerDotCount,_trigMat);
+      _trigColor.copy(_trigIdleHaloCol).lerp(_trigHotHaloCol,glow);
+      tagTriggerHaloMesh.setColorAt(triggerDotCount,_trigColor);
+      triggerDotCount++;
     }
 
-    const {showRec:showOrb,showMark}=evaluateTagActionPills({
+    candidates.push({
+      tagId:entry.tagId,
       isResting:rest.isResting,
-      recording:entry.recording,
-      recordAllActive,
-      hasPose:Boolean(entry.displayMatrix),
-      wasOpen,
-      holding,
-      minTagDist,
-      minZoneDist,
-      minRecDist:minOrbDist,
-      minMarkDist,
+      edgeMm:entry.edgeMm,
+      matrix:entry.displayMatrix,
+      carryingHand:directCarry,
+      suppressedHands,
+      sideSign:tagSideSign,
+      trigger,
     });
-    const pillSize=TAG_ACTION_PILL_DEFAULTS.pillSizeM;
-    const hotDistM=TAG_ACTION_PILL_DEFAULTS.pillHotDistM;
-    const pokeDistM=TAG_ACTION_PILL_DEFAULTS.pillPokeDistM;
-    const releaseDistM=TAG_ACTION_PILL_DEFAULTS.pillReleaseDistM;
-    const recCloser=!showMark||minOrbDist<=minMarkDist;
-    const markCloser=!showOrb||minMarkDist<minOrbDist;
+  }
 
-    entry.recOrbVisible=showOrb;
-    const orbHot=showOrb&&recCloser&&minOrbDist<hotDistM;
-    const orbScale=entry.recording?entry.recOrbScale:(orbHot?1.22:0.92);
-    const orbHex=orbHot?0xfef08a:(entry.recording?0xef4444:0x0ea5e9);
-    if(showOrb){
-      recOrbBatch.setPoint(entry.recOrbSlot,ox,oy,oz,orbScale);
-      if(entry.recOrbColorHex!==orbHex){
-        entry.recOrbColorHex=orbHex;
-        recOrbBatch.setColor(entry.recOrbSlot,orbHex);
-      }
-      recOrbBatch.setVisible(entry.recOrbSlot,true);
-      drawRecOrbPill(entry,entry.recording,orbHot);
-      badgeMesh.setQuad(entry.recPillSlot,entry.recOrbPosL,pillSize,pillSize,true);
+  tagTriggerDotMesh.count=triggerDotCount;
+  tagTriggerDotMesh.visible=triggerDotCount>0;
+  tagTriggerHaloMesh.count=triggerDotCount;
+  tagTriggerHaloMesh.visible=triggerDotCount>0;
+  if(triggerDotCount>0){
+    tagTriggerDotMesh.instanceMatrix.needsUpdate=true;
+    if(tagTriggerDotMesh.instanceColor)tagTriggerDotMesh.instanceColor.needsUpdate=true;
+    tagTriggerHaloMesh.instanceMatrix.needsUpdate=true;
+    if(tagTriggerHaloMesh.instanceColor)tagTriggerHaloMesh.instanceColor.needsUpdate=true;
+  }
+
+  // Release reopen-lock once all eligible probes pull away > 11.5 cm from the previously triggered tag.
+  if(tagRingState.reopenLockedTagId!=null){
+    const lockedEntry=movableTools.get(tagRingState.reopenLockedTagId);
+    if(!lockedEntry||!lockedEntry.visible||!lockedEntry.displayMatrix){
+      tagRingState.reopenLockedTagId=null;
     }else{
-      recOrbBatch.setVisible(entry.recOrbSlot,false);
-      badgeMesh.setQuadVisible(entry.recPillSlot,false);
+      const m=lockedEntry.displayMatrix;
+      const sup=suppressedByTag.get(lockedEntry.tagId);
+      let minD=Infinity;
+      for(const pr of probes){
+        if(!pr.pointingEligible)continue;
+        if(sup&&pr.kind==='hand'&&sup.has(pr.handedness))continue;
+        const d=Math.hypot(m[12]-pr.pos[0],m[13]-pr.pos[1],m[14]-pr.pos[2]);
+        if(d<minD)minD=d;
+      }
+      if(minD>TAG_RING_MENU_DEFAULTS.reopenClearDistM){
+        tagRingState.reopenLockedTagId=null;
+      }
+    }
+  }
+
+  // 1. Active Bouquet Menu branch (strict single-tag lock: all other tags are locked out until close!).
+  if(tagRingState.open){
+    const openEntry=movableTools.get(tagRingState.tagId);
+    const openRest=openEntry?restByTag.get(openEntry.tagId):null;
+    const openCarry=openEntry?carryByTag.get(openEntry.tagId):null;
+    const openSuppressed=openEntry?suppressedByTag.get(openEntry.tagId):null;
+
+    if(!openEntry||!openEntry.visible||!openEntry.displayMatrix||!tagRingState.anchorPosL){
+      hideTagRingMenu();
+    }else{
+      const tx=openEntry.displayMatrix[12],ty=openEntry.displayMatrix[13],tz=openEntry.displayMatrix[14];
+      const movedM=Math.hypot(
+        tx-tagRingState.anchorPosL[0],
+        ty-tagRingState.anchorPosL[1],
+        tz-tagRingState.anchorPosL[2],
+      );
+      if((openCarry||openSuppressed?.size>0)&&openRest?.isResting){
+        tagRingState.anchorPosL[0]=tx;
+        tagRingState.anchorPosL[1]=ty;
+        tagRingState.anchorPosL[2]=tz;
+      }else if(movedM>TAG_RING_MENU_DEFAULTS.maxTagMoveM){
+        hideTagRingMenu();
+      }
     }
 
-    entry.markOrbVisible=showMark;
-    const markHot=showMark&&markCloser&&minMarkDist<hotDistM;
-    const markScale=markHot?1.22:0.92;
-    const markHex=markHot?0xfef08a:0x22d3ee;
-    if(showMark){
-      recOrbBatch.setPoint(entry.markOrbSlot,mx,my,mz,markScale);
-      if(entry.markOrbColorHex!==markHex){
-        entry.markOrbColorHex=markHex;
-        recOrbBatch.setColor(entry.markOrbSlot,markHex);
-      }
-      recOrbBatch.setVisible(entry.markOrbSlot,true);
-      drawMarkOrbPill(entry,markHot);
-      badgeMesh.setQuad(entry.markPillSlot,entry.markOrbPosL,pillSize,pillSize,true);
-    }else{
-      recOrbBatch.setVisible(entry.markOrbSlot,false);
-      badgeMesh.setQuadVisible(entry.markPillSlot,false);
-    }
+    if(tagRingState.open){
+      const activeEntry=movableTools.get(tagRingState.tagId);
+      const activeSup=suppressedByTag.get(activeEntry.tagId);
+      const rootItems=buildTagRingItems({
+        mode:'scan',
+        recording:activeEntry.recording,
+        recordAllActive,
+        extraItems:getTagRingExtras(activeEntry,'scan'),
+      });
+      let level=resolveTagRingLevel(rootItems,tagRingState.path);
+      if(level.items.length===0){
+        hideTagRingMenu();
+      }else{
+        tagRingState.path=level.validPath;
+        let layout=computeTagRingLayout({
+          tagCenterL:tagRingState.anchorPosL,
+          viewerPosL,
+          viewerRightL:rightL,
+          viewerUpL:upL,
+          items:level.items,
+          depth:level.depth,
+          sideSign:tagRingState.sideSign,
+        });
 
-    // 1. Left icon-only Record / Stop button poke (2.6 cm hit zone, 650 ms start / 350 ms stop, > 4.2 cm release).
-    if(showOrb&&recCloser&&minOrbDist<pokeDistM){
-      entry.markHoldSince=null;
-      if(!entry.recHoldConsumed){
-        if(entry.recHoldSince==null)entry.recHoldSince=now;
-        const holdTargetMs=entry.recording?REC_STOP_HOLD_MS:REC_START_HOLD_MS;
-        const prog=Math.min(1,(now-entry.recHoldSince)/holdTargetMs);
-        const orbW=lPointToWorld(world,ox,oy,oz);
-        pinLoadSprite.visible=true;
-        pinLoadSprite.position.set(orbW[0],orbW[1]+0.026,orbW[2]);
-        const sc=0.032+prog*0.010;
-        pinLoadSprite.scale.set(sc,sc,1);
-        pinLoadMat.opacity=1;
-        drawPinLoader(prog,entry.recording?'#22c55e':'#ef4444',entry.recording?'■':'●',false);
-        liveTouchLoaderActive=true;
-        if(prog>=1){
-          entry.recHoldConsumed=true;
-          entry.recHoldSince=null;
-          liveTouchLoaderActive=false;
-          setTagRecording(entry,!entry.recording,now);
+        // Auto-close cleanly when eligible pointing hand pulls away from both menu and tag (no Close button needed!).
+        let minMenuDist=Infinity,minTagDist=Infinity;
+        const mc=layout.ringCenterL,tc=tagRingState.anchorPosL;
+        for(const pr of probes){
+          if(!pr.pointingEligible)continue;
+          if(activeSup&&pr.kind==='hand'&&activeSup.has(pr.handedness))continue;
+          const dm=Math.hypot(mc[0]-pr.pos[0],mc[1]-pr.pos[1],mc[2]-pr.pos[2]);
+          const dt=Math.hypot(tc[0]-pr.pos[0],tc[1]-pr.pos[1],tc[2]-pr.pos[2]);
+          if(dm<minMenuDist)minMenuDist=dm;
+          if(dt<minTagDist)minTagDist=dt;
+        }
+        if(minMenuDist>TAG_RING_MENU_DEFAULTS.autoCloseMenuDistM&&minTagDist>TAG_RING_MENU_DEFAULTS.autoCloseTagDistM){
+          hideTagRingMenu();
+        }else{
+          const hit=hitTestTagRing(layout,probes,{suppressedHands:activeSup});
+          if(hit?.probeId){
+            recordProbeProximity(hit.probeId,hit.dist2D);
+          }
+
+          // When NOT hovering an active petal, touching another tag's upper-corner trigger switches immediately!
+          if(!hit){
+            const otherCandidates=candidates.filter((c)=>c.tagId!==tagRingState.tagId);
+            const otherFocused=selectFocusedTag(otherCandidates,probes,{
+              reopenLockedTagId:tagRingState.reopenLockedTagId,
+              viewerPosL,
+              viewerRightL:rightL,
+              viewerUpL:upL,
+            });
+            if(otherFocused){
+              const nextEntry=movableTools.get(otherFocused.tagId);
+              if(nextEntry&&nextEntry.displayMatrix){
+                const nextRoot=buildTagRingItems({
+                  mode:'scan',
+                  recording:nextEntry.recording,
+                  recordAllActive,
+                  extraItems:getTagRingExtras(nextEntry,'scan'),
+                });
+                if(nextRoot.length>0){
+                  if(!isEntryRecording(activeEntry))drawLiveBadge(activeEntry,activeEntry.lockState,activeEntry.handCoupled);
+                  const nm=nextEntry.displayMatrix;
+                  const nextSup=suppressedByTag.get(nextEntry.tagId);
+                  const nextCarry=carryByTag.get(nextEntry.tagId)||(nextSup?.has('right')?'right':(nextSup?.has('left')?'left':null));
+                  const nextSide=resolveMenuQuadrantSide({pointerHand:otherFocused.handedness,carryingHand:nextCarry});
+                  openTagRingMenu(tagRingState,{tagId:nextEntry.tagId,mode:'scan',sideSign:nextSide,anchorPosL:[nm[12],nm[13],nm[14]],nowMs:now});
+                  if(!isEntryRecording(nextEntry))drawLiveBadge(nextEntry,'near',nextEntry.handCoupled);
+                  const nextLevel=resolveTagRingLevel(nextRoot,tagRingState.path);
+                  const nextLayout=computeTagRingLayout({
+                    tagCenterL:tagRingState.anchorPosL,
+                    viewerPosL,
+                    viewerRightL:rightL,
+                    viewerUpL:upL,
+                    items:nextLevel.items,
+                    depth:nextLevel.depth,
+                    sideSign:tagRingState.sideSign,
+                  });
+                  drawTagRingMenuCanvas(nextLayout,nextLevel,null,0);
+                  positionTagRingMesh(nextLayout);
+                  return;
+                }
+              }
+            }
+          }
+
+          const dwell=stepTagRingDwell(tagRingState,hit,now);
+          if(dwell.triggered&&hit){
+            if(hit.kind==='back'){
+              stepBackTagRingMenu(tagRingState,now);
+              level=resolveTagRingLevel(rootItems,tagRingState.path);
+              layout=computeTagRingLayout({
+                tagCenterL:tagRingState.anchorPosL,
+                viewerPosL,
+                viewerRightL:rightL,
+                viewerUpL:upL,
+                items:level.items,
+                depth:level.depth,
+                sideSign:tagRingState.sideSign,
+              });
+            }else if(hit.item&&Array.isArray(hit.item.children)&&hit.item.children.length>0){
+              enterTagRingSubmenu(tagRingState,hit.item.id,now);
+              level=resolveTagRingLevel(rootItems,tagRingState.path);
+              layout=computeTagRingLayout({
+                tagCenterL:tagRingState.anchorPosL,
+                viewerPosL,
+                viewerRightL:rightL,
+                viewerUpL:upL,
+                items:level.items,
+                depth:level.depth,
+                sideSign:tagRingState.sideSign,
+              });
+            }else if(hit.item){
+              if(hit.item.id==='record'){
+                setTagRecording(activeEntry,!activeEntry.recording,now);
+              }else if(hit.item.id==='timecopy'){
+                const snapshotPose=((activeEntry.lockState==='locked'&&activeEntry.lockedMatrix)?activeEntry.lockedMatrix:activeEntry.displayMatrix).slice();
+                stampMovableWaypoint(activeEntry.tagId,activeEntry.edgeMm,snapshotPose,now,{skipLine:true,isTimeCopy:true});
+              }else if(typeof hit.item.onSelect==='function'){
+                hit.item.onSelect(activeEntry,{now});
+              }
+              hideTagRingMenu({lockReopenTagId:activeEntry.tagId});
+              if(!isEntryRecording(activeEntry))drawLiveBadge(activeEntry,activeEntry.lockState,activeEntry.handCoupled);
+              return;
+            }
+          }
+
+          if(tagRingState.open){
+            drawTagRingMenuCanvas(layout,level,hit,tagRingState.dwellProgress);
+            positionTagRingMesh(layout);
+          }
         }
       }
-      continue;
-    }else{
-      entry.recHoldSince=null;
-      if(minOrbDist>releaseDistM)entry.recHoldConsumed=false;
+    }
+  }
+
+  // 2. Closed state: approach-to-open on the single closest resting tag (no physical pushing!).
+  if(!tagRingState.open){
+    tagRingMesh.visible=false;
+    tagRingLeaderLine.visible=false;
+    const prevHoveredId=tagRingState.hoveredTagId;
+    const focused=selectFocusedTag(candidates,probes,{
+      prevHoveredTagId:prevHoveredId,
+      reopenLockedTagId:tagRingState.reopenLockedTagId,
+      viewerPosL,
+      viewerRightL:rightL,
+      viewerUpL:upL,
+    });
+    tagRingState.hoveredTagId=focused?.tagId??null;
+
+    if(prevHoveredId!=null&&prevHoveredId!==tagRingState.hoveredTagId){
+      const prevEntry=movableTools.get(prevHoveredId);
+      if(prevEntry&&!isEntryRecording(prevEntry))drawLiveBadge(prevEntry,prevEntry.lockState,prevEntry.handCoupled);
     }
 
-    // 2. Right icon-only Spatial Pin button poke (2.6 cm hit zone, 400 ms hold, > 4.2 cm release).
-    if(showMark&&markCloser&&minMarkDist<pokeDistM){
-      if(!entry.markHoldConsumed){
-        drawLiveBadge(entry,'near',entry.handCoupled);
-        if(entry.markHoldSince==null)entry.markHoldSince=now;
-        const prog=Math.min(1,(now-entry.markHoldSince)/MARK_HOLD_MS);
-        const markW=lPointToWorld(world,mx,my,mz);
-        pinLoadSprite.visible=true;
-        pinLoadSprite.position.set(markW[0],markW[1]+0.026,markW[2]);
-        const sc=0.032+prog*0.010;
-        pinLoadSprite.scale.set(sc,sc,1);
-        pinLoadMat.opacity=1;
-        drawPinLoader(prog,'#22d3ee','pin',false);
-        liveTouchLoaderActive=true;
-        if(prog>=1){
-          entry.markHoldConsumed=true;
-          entry.markHoldSince=null;
-          liveTouchLoaderActive=false;
-          const snapshotPose=((entry.lockState==='locked'&&entry.lockedMatrix)?entry.lockedMatrix:entry.displayMatrix).slice();
-          stampMovableWaypoint(entry.tagId,entry.edgeMm,snapshotPose,now,{skipLine:true,isTimeCopy:true});
-          drawLiveBadge(entry,entry.lockState,entry.handCoupled);
+    if(focused){
+      recordProbeProximity(focused.probeId,focused.surfaceDist);
+      const entry=movableTools.get(focused.tagId);
+      if(entry&&entry.displayMatrix){
+        const rootItems=buildTagRingItems({
+          mode:'scan',
+          recording:entry.recording,
+          recordAllActive,
+          extraItems:getTagRingExtras(entry,'scan'),
+        });
+        if(rootItems.length>0){
+          const m=entry.displayMatrix;
+          const sup=suppressedByTag.get(entry.tagId);
+          const carry=carryByTag.get(entry.tagId)||(sup?.has('right')?'right':(sup?.has('left')?'left':null));
+          const sideSign=resolveMenuQuadrantSide({pointerHand:focused.handedness,carryingHand:carry});
+          openTagRingMenu(tagRingState,{tagId:entry.tagId,mode:'scan',sideSign,anchorPosL:[m[12],m[13],m[14]],nowMs:now});
+          if(!isEntryRecording(entry))drawLiveBadge(entry,'near',entry.handCoupled);
+          const level=resolveTagRingLevel(rootItems,tagRingState.path);
+          const layout=computeTagRingLayout({
+            tagCenterL:tagRingState.anchorPosL,
+            viewerPosL,
+            viewerRightL:rightL,
+            viewerUpL:upL,
+            items:level.items,
+            depth:level.depth,
+            sideSign:tagRingState.sideSign,
+          });
+          drawTagRingMenuCanvas(layout,level,null,0);
+          positionTagRingMesh(layout);
         }
       }
-    }else{
-      entry.markHoldSince=null;
-      if(minMarkDist>releaseDistM)entry.markHoldConsumed=false;
-      if(!isEntryRecording(entry))drawLiveBadge(entry,entry.lockState,entry.handCoupled);
     }
   }
 }
@@ -7711,16 +10165,19 @@ function stampMovableWaypoint(tagId,edgeMm,lFromTag,atMs,{silent=false,skipLine=
       entry.dotsMesh.setMatrixAt(i,_tmpMat4);
       entry.dotsMesh.setColorAt(i,waypointDotColorFor(entry,w));
     }
+    entry.dotsMesh.count=entry.waypoints.length;
+    markAttributeRange(entry.dotsMesh.instanceMatrix,0,entry.waypoints.length*16);
+    if(entry.dotsMesh.instanceColor)markAttributeRange(entry.dotsMesh.instanceColor,0,entry.waypoints.length*3);
   }else{
     const idx=entry.waypoints.length;
     entry.waypoints.push(wp);
     _tmpMat4.makeScale(dotR,dotR,dotR).setPosition(cx,cy,cz);
     entry.dotsMesh.setMatrixAt(idx,_tmpMat4);
     entry.dotsMesh.setColorAt(idx,dotCol);
+    entry.dotsMesh.count=entry.waypoints.length;
+    markAttributeRange(entry.dotsMesh.instanceMatrix,idx*16,16);
+    if(entry.dotsMesh.instanceColor)markAttributeRange(entry.dotsMesh.instanceColor,idx*3,3);
   }
-  entry.dotsMesh.count=entry.waypoints.length;
-  entry.dotsMesh.instanceMatrix.needsUpdate=true;
-  if(entry.dotsMesh.instanceColor)entry.dotsMesh.instanceColor.needsUpdate=true;
   if(!silent){
     const flashPos=root.visible?lPointToWorld(root.matrix.elements,cx,cy,cz):null;
     if(flashPos)triggerPinFlash(flashPos,isTimeCopy?'#22d3ee':'#22c55e','✓');
@@ -7736,15 +10193,14 @@ function stampMovableWaypoint(tagId,edgeMm,lFromTag,atMs,{silent=false,skipLine=
 }
 
 function disposeMovableEntry(e){
+  cancelTrailRederive(e.tagId);
   freeEntryGapVisuals(e);
   if(e.frameSlot>=0)frameBatch.free(e.frameSlot);
   if(e.alertSlot>=0)alertGlowBatch.free(e.alertSlot);
   if(e.axesSlot>=0)axesBatch.free(e.axesSlot);
   if(e.faceSlot>=0){tagFaceMesh.clearSlot(e.faceSlot);tagFaceAtlas.release(e.faceSlot);}
-  if(e.recOrbSlot>=0)recOrbBatch.free(e.recOrbSlot);
-  if(e.recPillSlot>=0){badgeMesh.clearSlot(e.recPillSlot);badgeAtlas.release(e.recPillSlot);}
-  if(e.markOrbSlot>=0)recOrbBatch.free(e.markOrbSlot);
-  if(e.markPillSlot>=0){badgeMesh.clearSlot(e.markPillSlot);badgeAtlas.release(e.markPillSlot);}
+  if(tagRingState.open&&tagRingState.tagId===e.tagId)hideTagRingMenu();
+  if(tagRingState.hoveredTagId===e.tagId)tagRingState.hoveredTagId=null;
   if(e.trailTube){
     extraRoot.remove(e.trailTube.mesh);
     e.trailTube.dispose();
@@ -7760,6 +10216,18 @@ function disposeMovableEntry(e){
     e.lineBreaks=null;
     e.lineSegmentIds=null;
     e.lineSeqs=null;
+  }
+  if(e.originRailTube){
+    extraRoot.remove(e.originRailTube.mesh);
+    e.originRailTube.dispose();
+    e.originRailTube=null;
+    e.rawOriginDirs=null;
+    e.originDirs=null;
+    e.originNormals=null;
+    e.originRailPositions=null;
+    e.originCrossovers=null;
+    e.originRailRadii=null;
+    e.originRailFades=null;
   }
   e.passAnalysisMap?.clear?.();
   e.passAnalysisMap=null;
@@ -7783,6 +10251,7 @@ function disposeMovableEntry(e){
 
 function clearAllUserItems(){
   const hadItems=userItemCount()>0||extraPending.size>0;
+  exitTrailZoom({immediate:true});
   lastMeasureTrailFocusKey='';
   hideWaypointInspector();
   clearPins();
@@ -7792,6 +10261,9 @@ function clearAllUserItems(){
   liveTouchLoaderActive=false;
   pinLoadSprite.visible=false;
   for(const e of movableTools.values())disposeMovableEntry(e);
+  resetRawDots();
+  clearTimeout(rederiveTimer);rederiveTimer=null;
+  clearTrailRederiveQueue();
   trailGapBridgeBatch.clear();
   trailGapCapBatch.clear();
   for(const extra of placedExtras.values()){
@@ -7818,6 +10290,9 @@ function clearExtras(){
   scan.reset();
   handHistory.clear();
   for(const e of movableTools.values())disposeMovableEntry(e);
+  resetRawDots();
+  clearTimeout(rederiveTimer);rederiveTimer=null;
+  clearTrailRederiveQueue();
   trailGapBridgeBatch.clear();
   trailGapCapBatch.clear();
   for(const extra of placedExtras.values()){
@@ -7844,6 +10319,7 @@ function clearExtras(){
     ch.material?.dispose?.();
   }
   placedExtras=new Map();extraPending=new Map();movableTools=new Map();
+  resetRawDots();
   recordAllActive=false;lastModeRecAllKey='';
   lastExtraAlertFenceVer=-1;
   perimeterTagVisuals.clear();
@@ -7865,6 +10341,19 @@ const _haloNormal=new THREE.Vector3();
 const _haloMat4=new THREE.Matrix4();
 const _haloWorldUp=new THREE.Vector3(0,1,0);
 const _haloSectors=new Uint8Array(8);
+// Guided L-angle scan: ordered head stations (sector index: 0=right,2=up,4=left,6=down), left/right oblique first, then top, then the rest.
+const HALO_STATIONS=[
+  {sec:4,name:'LEFT',arrow:'←',hint:'slowly move your head LEFT · eyes stay on the L'},
+  {sec:0,name:'RIGHT',arrow:'→',hint:'slowly move your head RIGHT · eyes stay on the L'},
+  {sec:2,name:'ABOVE',arrow:'↑',hint:'rise slowly · look DOWN onto the L'},
+  {sec:6,name:'LOWER',arrow:'↓',hint:'go lower slowly · eyes stay on the L'},
+  {sec:3,name:'UP-LEFT',arrow:'↖',hint:'slowly up-left · eyes stay on the L'},
+  {sec:1,name:'UP-RIGHT',arrow:'↗',hint:'slowly up-right · eyes stay on the L'},
+  {sec:7,name:'LOW-RIGHT',arrow:'↘',hint:'slowly low-right · eyes stay on the L'},
+  {sec:5,name:'LOW-LEFT',arrow:'↙',hint:'slowly low-left · eyes stay on the L'},
+];
+const HALO_STATION_DWELL_MS=450;
+let _haloStation=0,_haloDwellSince=null;
 let _haloAnchored=false,_haloCursorX=0,_haloCursorY=0,_haloDoneCount=0,_haloVerifyMask=0,_haloMinDz=0,_haloMaxDz=0;
 
 function orientHaloToward(anchor,vx,vy,vz,vm){
@@ -7883,7 +10372,7 @@ function orientHaloToward(anchor,vx,vy,vz,vm){
 function resetOrbitGuide(){
   orbitMode=null;orbitCueKey=null;
   _haloAnchored=false;_haloCursorX=0;_haloCursorY=0;_haloDoneCount=0;_haloVerifyMask=0;_haloMinDz=0;_haloMaxDz=0;
-  _haloSectors.fill(0);
+  _haloSectors.fill(0);_haloStation=0;_haloDwellSince=null;
   orbitGuideGroup.visible=false;
   spatialHaloGroup.visible=false;
 }
@@ -7914,16 +10403,16 @@ function buildLiveTagBadgeState(now){
   return {items,extraIds,rmsText,key};
 }
 
-function drawOrbitCue(label,done,total,depthHint,goodFraming,{counterText='',tagState=null}={}){
+function drawOrbitCue(label,done,total,depthHint,goodFraming,{counterText='',tagState=null,progress=null,stop=false}={}){
   const ctx=orbitCueCanvas.getContext('2d');
-  ctx.clearRect(0,0,440,124);
-  ctx.fillStyle='rgba(8,14,24,0.88)';
-  ctx.beginPath();ctx.roundRect(4,4,432,116,14);ctx.fill();
-  ctx.strokeStyle=goodFraming?'#38bdf8':'#fbbf24';ctx.lineWidth=2.5;ctx.stroke();
+  ctx.clearRect(0,0,440,152);
+  ctx.fillStyle=stop?'rgba(110,18,24,0.94)':'rgba(8,14,24,0.88)';
+  ctx.beginPath();ctx.roundRect(4,4,432,144,14);ctx.fill();
+  ctx.strokeStyle=stop?'#f87171':(goodFraming?'#38bdf8':'#fbbf24');ctx.lineWidth=stop?5:2.5;ctx.stroke();
 
-  const text=depthHint?`${label} · ${depthHint}`:label;
+  const text=label;
   if(counterText){
-    ctx.fillStyle=goodFraming?'#f8fafc':'#fde047';
+    ctx.fillStyle=stop?'#ffffff':(goodFraming?'#f8fafc':'#fde047');
     ctx.font='bold 19px system-ui,sans-serif';ctx.textAlign='left';
     ctx.fillText(text,18,31,316);
     ctx.fillStyle='rgba(30,41,59,0.92)';
@@ -7933,16 +10422,25 @@ function drawOrbitCue(label,done,total,depthHint,goodFraming,{counterText='',tag
     ctx.font='bold 14px ui-monospace,monospace';ctx.textAlign='center';
     ctx.fillText(counterText,383,29,74);
   }else{
-    ctx.fillStyle=goodFraming?'#f8fafc':'#fde047';
+    ctx.fillStyle=stop?'#ffffff':(goodFraming?'#f8fafc':'#fde047');
     ctx.font='bold 19px system-ui,sans-serif';ctx.textAlign='center';
     ctx.fillText(text,220,31,404);
   }
 
+  if(depthHint){
+    ctx.fillStyle=stop?'#fecaca':(goodFraming?'#bae6fd':'#fde68a');ctx.font='600 15px system-ui,sans-serif';ctx.textAlign='left';
+    ctx.fillText(depthHint,18,58,404);
+  }
+  if(progress!=null){
+    const pf=Math.max(0,Math.min(1,progress));
+    ctx.fillStyle='rgba(51,65,85,0.9)';ctx.beginPath();ctx.roundRect(18,65,404,9,4);ctx.fill();
+    if(pf>0.005){ctx.fillStyle=stop?'#fca5a5':(goodFraming?'#4ade80':'#f59e0b');ctx.beginPath();ctx.roundRect(18,65,Math.max(8,404*pf),9,4);ctx.fill();}
+  }
   // Progress dots for orbital stations / lock timer.
   if(total>0){
     const n=Math.max(1,total),gap=Math.min(22,Math.floor(380/n)),startX=220-((n-1)*gap)/2;
     for(let i=0;i<n;i++){
-      ctx.beginPath();ctx.arc(startX+i*gap,54,i===done?6.5:5,0,Math.PI*2);
+      ctx.beginPath();ctx.arc(startX+i*gap,84,i===done?6.5:5,0,Math.PI*2);
       ctx.fillStyle=i<done?'#4ade80':i===done?'#fbbf24':'#475569';
       ctx.fill();
     }
@@ -7951,29 +10449,29 @@ function drawOrbitCue(label,done,total,depthHint,goodFraming,{counterText='',tag
   // Row 3: Live detected tags strip.
   if(tagState){
     ctx.fillStyle='#94a3b8';ctx.font='bold 13px ui-monospace,monospace';ctx.textAlign='left';
-    ctx.fillText('TAGS',18,97);
+    ctx.fillText('TAGS',18,125);
     const items=tagState.items.slice(0,3);
     items.forEach((it,idx)=>{
-      const px=68+idx*80,py=78,pw=72,ph=28;
+      const px=68+idx*80,py=98,pw=74,ph=40;
       const ok=it.status==='ok',warn=it.status==='warn';
       ctx.fillStyle=ok?'rgba(22,163,74,0.34)':warn?'rgba(217,119,6,0.34)':'rgba(127,29,29,0.28)';
       ctx.beginPath();ctx.roundRect(px,py,pw,ph,8);ctx.fill();
       ctx.strokeStyle=ok?'#4ade80':warn?'#fbbf24':'#f87171';ctx.lineWidth=1.8;ctx.stroke();
       ctx.fillStyle=ok?'#bbf7d0':warn?'#fde68a':'#fecaca';
-      ctx.font='bold 14px ui-monospace,monospace';ctx.textAlign='center';
+      ctx.font='bold 21px ui-monospace,monospace';ctx.textAlign='center';
       const sym=ok?'✓':warn?'!':'✗';
-      ctx.fillText(`${sym}${it.id}`,px+pw/2,py+19,pw-6);
+      ctx.fillText(`${sym}${it.id}`,px+pw/2,py+27,pw-6);
     });
     if(tagState.extraIds.length>0){
       const extraLabel=`+${tagState.extraIds.slice(0,3).join(',')}${tagState.extraIds.length>3?'…':''}`;
       ctx.fillStyle='rgba(8,51,68,0.65)';
-      ctx.beginPath();ctx.roundRect(312,78,112,28,8);ctx.fill();
+      ctx.beginPath();ctx.roundRect(312,98,112,40,8);ctx.fill();
       ctx.strokeStyle='#22d3ee';ctx.lineWidth=1.5;ctx.stroke();
       ctx.fillStyle='#67e8f9';ctx.font='bold 13px ui-monospace,monospace';ctx.textAlign='center';
-      ctx.fillText(extraLabel,368,97,104);
+      ctx.fillText(extraLabel,368,123,104);
     }else{
       ctx.fillStyle='#94a3b8';ctx.font='bold 13px ui-monospace,monospace';ctx.textAlign='center';
-      ctx.fillText(tagState.rmsText,368,97,104);
+      ctx.fillText(tagState.rmsText,368,123,104);
     }
   }
   ctx.textAlign='left';
@@ -8041,7 +10539,11 @@ function updateTagFirstSeenHint(pose,asPhase,anPhase,now){
   tagHintSprite.material.opacity=fresh?1:0.55;
 }
 
+const LOCK_MAX_DIST_CM=40;
+let _lockProg={frac:0,since:0};
+const LEAN_DIR={'←':[-1,0],'→':[1,0],'↑':[0,1],'↓':[0,-1],'↖':[-1,1],'↗':[1,1],'↘':[1,-1],'↙':[-1,-1]};
 function updateOrbitGuide(pose,asPhase,now,anState=null,asSummary=null){
+  leanSprite.visible=false;
   const activeMode=asPhase==='scanning'?'scan'
     :asPhase==='solving'?'solving'
     :(asPhase==='verifying'||asPhase==='checking')?'verify'
@@ -8051,10 +10553,10 @@ function updateOrbitGuide(pose,asPhase,now,anState=null,asSummary=null){
   if(!pose||!activeMode){orbitGuideGroup.visible=false;spatialHaloGroup.visible=false;return;}
   const tagState=buildLiveTagBadgeState(now);
   if(orbitMode!==activeMode){
-    orbitMode=activeMode;orbitCueKey=null;
+    orbitMode=activeMode;orbitCueKey=null;_lockProg={frac:0,since:now};
     if(activeMode==='scan'||activeMode==='verify'){
       _haloAnchored=false;_haloCursorX=0;_haloCursorY=0;_haloDoneCount=0;_haloVerifyMask=0;_haloMinDz=0;_haloMaxDz=0;
-      _haloSectors.fill(0);
+      _haloSectors.fill(0);_haloStation=0;_haloDwellSince=null;
     }
   }
   if(activeMode==='solving'){
@@ -8093,17 +10595,35 @@ function updateOrbitGuide(pose,asPhase,now,anState=null,asSummary=null){
     const shownDone=lockFrac>=1?req:Math.min(req-1,Math.floor(lockFrac*req));
     const spanSec=(Math.min(spanMs,minSpanMs)/1000).toFixed(1);
     const reqSec=(minSpanMs/1000).toFixed(1);
-    let label='LOCK L · HOLD STEADY',hint='',good=true,counterText=`${spanSec}/${reqSec}s`;
+    const remSec=Math.max(0,(minSpanMs-Math.min(spanMs,minSpanMs))/1000).toFixed(1);
+    let label=`LOCK L · HOLD STEADY ${remSec}s`,hint='',good=true,counterText=`${spanSec}/${reqSec}s`;
     if(creating){
       label='CREATING ANCHOR…';counterText='OK';good=true;
     }else if(seen<3){
-      label=`SHOW ALL 3 L-TAGS (${seen}/3)`;good=false;
+      label=`LOOK AT THE L · ${seen}/3 TAGS`;good=false;hint='keep all 3 tags in view and stay calm';
     }else if(Number.isFinite(q.lastRmsPx)&&Number.isFinite(lim.maxRmsPx)&&q.lastRmsPx>lim.maxRmsPx){
       label=`SHARPEN · RMS ${q.lastRmsPx.toFixed(1)}/${lim.maxRmsPx.toFixed(1)}px`;hint='CLOSER / STILL';good=false;
     }else if(Number.isFinite(q.spreadMm)&&Number.isFinite(lim.maxPositionSpreadM)&&q.spreadMm>lim.maxPositionSpreadM*1000){
       label=`HOLD STILL · ${q.spreadMm.toFixed(1)}/${(lim.maxPositionSpreadM*1000).toFixed(0)}mm`;good=false;
     }else if(Number.isFinite(q.spreadDeg)&&Number.isFinite(lim.maxOrientationSpreadDeg)&&q.spreadDeg>lim.maxOrientationSpreadDeg){
       label=`HOLD STILL · ${q.spreadDeg.toFixed(1)}°`;good=false;
+    }
+    if(lockFrac>_lockProg.frac+0.002||lockFrac<_lockProg.frac-0.05||creating)_lockProg={frac:lockFrac,since:now};
+    const lockStalled=!creating&&now-_lockProg.since>1400;
+    let stopStyle=false;
+    const goodPre=good;
+    if(!creating){
+      const fr=analyzeFraming();
+      if(seen<3&&fr.missing.length&&fr.missing.length<3&&!(fr.distCm!=null&&fr.distCm>LOCK_MAX_DIST_CM)&&!fr.tooSmall)hint=`tag ${fr.missing.join(', ')} not visible yet`;
+      if((fr.distCm!=null&&fr.distCm>LOCK_MAX_DIST_CM)||fr.tooSmall){
+        const dTxt=fr.distCm!=null?`${fr.distCm.toFixed(0)}→${LOCK_MAX_DIST_CM} cm`:'closer';
+        label=`FINAL STEP · MOVE CLOSER ${dTxt}`;good=false;hint='then STOP and hold still for 1 second';
+      }else if(good&&fr.status!=='good'){label=fr.cue;good=false;hint='timer pauses until framing is good';}
+      else if(good){label=`✋ STOP · DO NOT MOVE ${remSec}s`;hint='all 3 tags seen · hold your head completely still';stopStyle=true;}
+      if(lockStalled&&goodPre&&seen>=3&&!(fr.distCm!=null&&fr.distCm>LOCK_MAX_DIST_CM)){
+        label='MOVE CLOSER · ABOUT 30 CM';good=false;stopStyle=false;
+        hint=(anState?.quality?.reason||'timer is not running')+' · then STOP';
+      }
     }
     if(tagHintHasPos.v&&now-tagHintLastSeenMs<=4000){
       if(!_haloAnchored){_haloAnchor.copy(tagHintTarget);_haloAnchored=true;}
@@ -8121,8 +10641,9 @@ function updateOrbitGuide(pose,asPhase,now,anState=null,asSummary=null){
     }else{
       spatialHaloGroup.visible=false;
     }
-    const ck=`lock:${creating?1:0}:${shownDone}:${req}:${label}:${hint}:${counterText}:${good?1:0}:${tagState.key}`;
-    if(ck!==orbitCueKey){orbitCueKey=ck;drawOrbitCue(label,shownDone,req,hint,good,{counterText,tagState});}
+    const pbar=Math.round(lockFrac*40);
+    const ck=`lock:${stopStyle?1:0}:${creating?1:0}:${shownDone}:${req}:${label}:${hint}:${counterText}:${good?1:0}:${pbar}:${tagState.key}`;
+    if(ck!==orbitCueKey){orbitCueKey=ck;drawOrbitCue(label,shownDone,req,hint,good,{counterText,tagState,progress:lockFrac,stop:stopStyle});}
     return;
   }
 
@@ -8183,23 +10704,41 @@ function updateOrbitGuide(pose,asPhase,now,anState=null,asSummary=null){
   let doneCount=0,totalCount=8,cueLabel='',depthHint='';
   const pulse=0.5+0.5*Math.sin(now*0.006);
   if(isScan){
-    if(seenOk&&radial>=0.045&&hoveredSec>=0&&!_haloSectors[hoveredSec]){
-      _haloSectors[hoveredSec]=1;
-      _haloDoneCount++;
-    }
+    const sampFrac0=asSummary&&asSummary.required>0?Math.min(1,asSummary.count/asSummary.required):0;
+    const st=HALO_STATIONS[Math.min(_haloStation,HALO_STATIONS.length-1)];
+    const inTarget=_haloStation<8&&seenOk&&radial>=0.045&&hoveredSec===st.sec;
+    let dwellFrac=0;
+    if(inTarget){
+      if(_haloDwellSince==null)_haloDwellSince=now;
+      dwellFrac=Math.min(1,(now-_haloDwellSince)/HALO_STATION_DWELL_MS);
+      if(dwellFrac>=1){
+        _haloSectors[st.sec]=1;_haloDoneCount++;_haloStation++;_haloDwellSince=null;dwellFrac=0;
+        playModeTick('pin');
+      }
+    }else _haloDwellSince=null;
     doneCount=_haloDoneCount;totalCount=8;
+    const curSec=_haloStation<8?HALO_STATIONS[_haloStation].sec:-1;
     for(let i=0;i<8;i++){
       const mat=haloSectorMats[i];
       if(_haloSectors[i]){mat.color.setHex(0x22c55e);mat.opacity=0.95;}
-      else if(i===hoveredSec&&radial>=0.045){mat.color.setHex(seenOk?0x38bdf8:0xf87171);mat.opacity=0.90;}
-      else{mat.color.setHex(seenOk?0x94a3b8:0xf87171);mat.opacity=(seenOk?0.36:0.28)+0.16*pulse;}
+      else if(i===curSec){mat.color.setHex(inTarget?0x4ade80:0xfde047);mat.opacity=0.65+0.35*pulse;}
+      else{mat.color.setHex(0x475569);mat.opacity=0.2;}
     }
     const depthSpan=_haloMaxDz-_haloMinDz;
-    if(doneCount===0)cueLabel='SWEEP HEAD AROUND HALO';
-    else if(doneCount<8)cueLabel=`SWEEP REMAINING ARCS (${doneCount}/8)`;
+    if(_haloStation<8){
+      const cs=HALO_STATIONS[_haloStation];
+      cueLabel=inTarget?`✋ STOP · HOLD STILL ${Math.round(dwellFrac*10)*10}%`:`${_haloStation+1}/8 · ${cs.arrow} ${cs.name}`;
+      depthHint=inTarget?'do not move your head':cs.hint;
+    }
     else if(depthSpan<0.05)cueLabel='LEAN CLOSER & BACK';
-    else cueLabel='SMOOTH CIRCLES · ALMOST READY';
-    if(doneCount>=4&&depthSpan<0.05)depthHint=_haloMaxDz<0.03?'CLOSER / BACK':'';
+    else{cueLabel=`COLLECTING SAMPLES ${Math.round(sampFrac0*100)}%`;depthHint='keep the L in view and move slowly';}
+    if(_haloStation>=8&&depthSpan<0.05)depthHint=_haloMaxDz<0.03?'CLOSER / BACK':'';
+    if(_haloStation<8&&!inTarget&&framing.status==='good'){
+      const dir=LEAN_DIR[HALO_STATIONS[_haloStation].arrow]||[0,0];
+      leanSprite.visible=true;
+      leanSprite.position.set(dir[0]*0.27,-0.06+dir[1]*0.13,-1.0);
+      drawLeanArrow(dir[0],dir[1],now,false);
+    }
   }else{
     if(seenOk){
       if(dx<-0.032)_haloVerifyMask|=1;
@@ -8214,16 +10753,18 @@ function updateOrbitGuide(pose,asPhase,now,anState=null,asSummary=null){
       else if(isLeft||isRight){mat.color.setHex(seenOk?0x38bdf8:0xf87171);mat.opacity=(seenOk?0.42:0.30)+0.18*pulse;}
       else{mat.color.setHex(0x475569);mat.opacity=0.16;}
     }
-    cueLabel=!leftDone?'SWEEP LEFT':!rightDone?'SWEEP RIGHT':'HOLD STEADY';
+    cueLabel=!leftDone?'SWEEP LEFT':!rightDone?'SWEEP RIGHT':`VERIFYING ${Math.round((asSummary&&asSummary.required>0?Math.min(1,asSummary.count/asSummary.required):0)*100)}%`;
+    if(leftDone&&rightDone)depthHint='hold steady, almost done';
   }
 
   orbitGuideGroup.visible=true;
   const shownLabel=framing.status!=='good'?framing.cue:cueLabel;
   const shownHint=framing.status==='good'?depthHint:'';
-  const ck=`${orbitMode}:${doneCount}:${totalCount}:${shownLabel}:${shownHint}:${framing.status}:${counterText}:${tagState.key}`;
+  const sampFrac=asSummary&&asSummary.required>0?Math.min(1,asSummary.count/asSummary.required):0;
+  const ck=`${orbitMode}:${doneCount}:${totalCount}:${shownLabel}:${shownHint}:${framing.status}:${counterText}:${Math.round(sampFrac*40)}:${tagState.key}`;
   if(ck!==orbitCueKey){
     orbitCueKey=ck;
-    drawOrbitCue(shownLabel,doneCount,totalCount,shownHint,framing.status==='good',{counterText,tagState});
+    drawOrbitCue(shownLabel,doneCount,totalCount,shownHint,framing.status==='good',{counterText,tagState,progress:sampFrac,stop:framing.status==='good'&&shownLabel.startsWith('✋')});
   }
 }
 
@@ -8646,7 +11187,7 @@ function drawCameraInset(ctx,x,y,w,h,framing,{drawVideo=true,motion=null}={}){
     if(drawVideo){
       ctx.drawImage(video,x,y,w,h);
     }else{
-      // Schematic quad radar during Step 4 SCAN avoids main-thread GPU video-readback stalls so XR stays near 90 FPS.
+      // Schematic quad radar during Step 4 SCAN avoids main-thread GPU video-readback stalls so XR stays near 90 Hz render.
       ctx.strokeStyle='rgba(51,65,85,0.55)';ctx.lineWidth=1;
       ctx.beginPath();
       ctx.moveTo(x+w/2,y+6);ctx.lineTo(x+w/2,y+h-6);
@@ -8783,7 +11324,7 @@ function renderLeftHud(now,as,an,cs){
       const fenceCnt=perimeterFence?perimeterFence.dynamicCount():0;
       const recCount=[...movableTools.values()].filter(isEntryRecording).length;
       const fenceBadge=fStatus==='active'?`Fence:${fenceCnt}/7`:(fStatus==='offered'?'TL READY':'SCAN');
-      title=recCount?`STEP 4/4 · ● REC PATH (${recCount})`:(recordAllActive?'STEP 4/4 · ● REC ALL (IDLE)':(extraScanActive?`STEP 4/4 · ${fenceBadge} · T:${movableTools.size}`:'STEP 4/4 · MEASURE (90 FPS)'));
+      title=recCount?`STEP 4/4 · ● REC PATH (${recCount})`:(recordAllActive?'STEP 4/4 · ● REC ALL (IDLE)':(extraScanActive?`STEP 4/4 · ${fenceBadge} · T:${movableTools.size}`:'STEP 4/4 · MEASURE (90 Hz render)'));
       accent=recCount||recordAllActive?'#ef4444':(extraScanActive?'#22d3ee':'#22c55e');progress=1;
       copy=fStatus==='offered'
         ?'TL #353 found! Press TL on the table (or Trigger) to activate the 20 cm perimeter.'
@@ -8791,7 +11332,7 @@ function renderLeftHud(now,as,an,cs){
           ?(fStatus==='active'
             ?'Auto-Lock + Follow · ● = path · Pin = Time-Copy · slide 353–359 for fence.'
             :'Auto-Lock + Follow · ● = path · Pin = Time-Copy · L-Fist = MEASURE.')
-          :'Camera OFF (90 FPS). Hover + Pinch to pin/unpin · L-Fist / Grip = SCAN.');
+          :'Camera OFF (90 Hz render). Hover + Pinch to pin/unpin · L-Fist / Grip = SCAN.');
       controls=now<reanchorConfirmUntil
         ?'PRESS TRIGGER AGAIN (1.5s) to re-anchor!'
         :`L-Fist (0.55s) / Palm-Dot: ${extraScanActive?'MEASURE':'SCAN (●)'} · Wrist-Dot: Menu`;
@@ -8877,8 +11418,8 @@ function renderLeftHud(now,as,an,cs){
     c.fillText(`Tools:  ${movableTools.size} · Pins: ${pinnedPoints.size}/${MAX_PINNED_POINTS}`,256,270);
     c.fillStyle='#94a3b8';c.font='15px system-ui';
     const fenceHint=perimeterFence
-      ?(fSnap?.status==='offered'?'Press TL #353 to raise 20 cm perimeter & walk table.':(fSnap?.status==='active'?'SCAN updates 353–359 fence & locks tags; switch to MEASURE for 90 FPS.':'Show TL #353 in SCAN to offer perimeter; hover + Pinch to pin.'))
-      :'SCAN locks tags & records paths; switch to MEASURE for 90 FPS hover + Pinch.';
+      ?(fSnap?.status==='offered'?'Press TL #353 to raise 20 cm perimeter & walk table.':(fSnap?.status==='active'?'SCAN updates 353–359 fence & locks tags; switch to MEASURE for 90 Hz render.':'Show TL #353 in SCAN to offer perimeter; hover + Pinch to pin.'))
+      :'SCAN locks tags & records paths; switch to MEASURE for 90 Hz render hover + Pinch.';
     wrapText(c,fenceHint,256,296,240,20,3);
   }
 
@@ -9010,7 +11551,9 @@ function renderRightHud(now,as,an,cs){
   const syncTag=(lastMotionState&&now-lastMotionState.atMs<1200)
     ?(lastMotionState.frozen?'HOLD':(lastMotionState.source==='optical-perimeter'?'P-0ms':(lastMotionState.source==='optical-l'?'L-0ms':'XR')))
     :(profile?`${Math.round(profile.timeOffsetMs)}ms`:'–');
-  const line2=`${APP_VERSION_LABEL} · ${cs.sourceSize.join('×')} · ${rvfcHz.toFixed(0)}Hz${cs.rvfcStalled?'!':''} · ${rbMode} · ${syncTag}`;
+  const fmtHz=v=>Number.isFinite(v)?v.toFixed(0):'–';
+  let recPts=0;for(const m of movableTools.values())recPts+=m.rawRec?.length||0;
+  const line2=`${APP_VERSION_LABEL} · ${cs.sourceSize.join('×')} · cam ${fmtHz(cs.measuredCameraHz??rvfcHz)}/det ${fmtHz(cs.measuredDetectHz)}Hz${cs.rvfcStalled?'!':''}${recPts?` · REC ${recPts}`:''} · ${rbMode} · ${syncTag}`;
   const auditState=audit.state();
   const fStat=perimeterFence?.status()??'idle';
   const fText=fStat==='active'?`${perimeterFence.dynamicCount()}/7`:(fStat==='offered'?'TL ready':'off');
@@ -9067,6 +11610,16 @@ function renderTopHudBar(now,as,an,cs){
 const _hudTmpV=new THREE.Vector3();
 const _hudTmpG=new THREE.Vector3();
 const _hudGrabPool=Array.from({length:4},()=>({id:'',worldPos:new THREE.Vector3(),rayOrigin:new THREE.Vector3(),rayDir:new THREE.Vector3(),hasRay:false,pinching:false,releasing:false}));
+// Drag-safety: a HUD panel only starts moving after the pinch has been held on its grab handle for HUD_GRAB_DWELL_MS.
+const pillPokeLock=new Map(),PILL_RELOCK_MS=1000;
+const HUD_GRAB_DWELL_MS=550,HUD_GRAB_NEAR_M=0.055;
+const _hudGrabCand={key:'',since:0,seen:false};
+function hudGrabArm(panel,probeId,now){
+  const key=`${panel.id}|${probeId}`;
+  _hudGrabCand.seen=true;
+  if(_hudGrabCand.key!==key){_hudGrabCand.key=key;_hudGrabCand.since=now;}
+  return now-_hudGrabCand.since>=HUD_GRAB_DWELL_MS;
+}
 function updateHudPanelDragging(frameInputs,pose,now){
   if(!hudPanelsVisible||leaveConfirmState||!pose||!session||!space){
     hudDragState=null;
@@ -9120,6 +11673,7 @@ function updateHudPanelDragging(frameInputs,pose,now){
     g.pinching=pinching;g.releasing=releasing;
   }
 
+  _hudGrabCand.seen=false;
   hudRig.updateMatrixWorld(true);
   if(hudDragState){
     let g=null;
@@ -9154,9 +11708,9 @@ function updateHudPanelDragging(frameInputs,pose,now){
         const g=_hudGrabPool[i];
         // 1. Direct near-touch grab (< 8.5 cm)
         const dist=g.worldPos.distanceTo(_hudTmpG);
-        if(dist<0.085){
+        if(dist<HUD_GRAB_NEAR_M){
           hot=true;
-          if(g.pinching){
+          if(g.pinching&&hudGrabArm(p,g.id,now)){
             _hudTmpV.copy(g.worldPos);
             hudRig.worldToLocal(_hudTmpV);
             hudDragState={panel:p,probeId:g.id,mode:'near',rayDist:0,offsetLocal:p.mesh.position.clone().sub(_hudTmpV)};
@@ -9172,7 +11726,7 @@ function updateHudPanelDragging(frameInputs,pose,now){
             hot=true;
             hudRayDot.visible=true;
             hudRayDot.position.copy(hits[0].point);
-            if(g.pinching){
+            if(g.pinching&&hudGrabArm(p,g.id,now)){
               _hudTmpV.copy(hits[0].point);
               hudRig.worldToLocal(_hudTmpV);
               hudDragState={panel:p,probeId:g.id,mode:'ray',rayDist:hits[0].distance,offsetLocal:p.mesh.position.clone().sub(_hudTmpV)};
@@ -9183,9 +11737,11 @@ function updateHudPanelDragging(frameInputs,pose,now){
         }
       }
     }
-    p.grab.mat.color.setHex(hudDragState?.panel===p?0x4ade80:(hot?0xfde047:0x94a3b8));
+    const arming=!hudDragState&&_hudGrabCand.seen&&_hudGrabCand.key.startsWith(p.id+'|');
+    p.grab.mat.color.setHex(hudDragState?.panel===p?0x4ade80:(arming?0xfb923c:(hot?0xfde047:0x94a3b8)));
     p.grab.mat.opacity=hudDragState?.panel===p?1.0:(hot?0.98:0.82);
   }
+  if(!_hudGrabCand.seen)_hudGrabCand.key='';
 }
 
 const anchor=createLAnchorController({
@@ -9267,8 +11823,16 @@ function finalizeDiagnostics(){
     segments:m.trailSegmentCount||(m.lineCount>0?1:0),
     gaps:m.trailGaps?.length||0,
     lastMatrix:m.lastMatrix,
+    rawPoints:m.rawRec?.length||0,rawDropped:m.rawRec?.dropped||0,rawAvgHz:m.rawRec?.averageHz()??null,displayPoints:m.lineCount||0,
   }));
+  diagnostics.recording={maxHz:REC_MAX_HZ,spacingMm:REC_SPACING_MM,maxPointsPerTag:REC_MAX_POINTS,
+    measuredCameraHz:diagnostics.camera?.measuredCameraHz??null,measuredDetectHz:diagnostics.camera?.measuredDetectHz??null,
+    actualTrackFrameRate:diagnostics.camera?.actualTrackFrameRate??null,requestedFrameRate:diagnostics.camera?.requestedFrameRate??null};
+  diagnostics.lighting={last:lightLast??null,historyScores:lightScoreHistory.slice()};
   lastDiagnostics=structuredClone(diagnostics);
+  // Raw recordings can be large: kept beside the diagnostics and written only to the downloaded file.
+  lastRawRecordings={};
+  for(const m of movableTools.values())if(m.rawRec?.length)lastRawRecordings[m.tagId]=m.rawRec.snapshot();
   $('download').disabled=false;
   console.info('[webxr-apriltag] session diagnostics:',lastDiagnostics);
 }
@@ -9280,7 +11844,7 @@ function clean(s){
   assistant?.dispose();assistant=null;capture.stop();anchor.end(performance.now());obsBuffer.clear();tagInL.reset();lastShownUpgradeReason='';tagHandCoupler.reset();tagPredictor.reset();scan.reset();handHistory.clear();clearTrail();hideWaypointInspector();hideAllProbeCursors();clearPins();resetSpatialPortals();
   hoveredTlOffer=false;tlOfferPressSince=null;tlOfferGroup.visible=false;fenceGroup.visible=false;fenceRiseStartMs=0;perimeterCompleteAnnounced=false;perimeterOfferSuppressed=false;
   clearFenceBreaches();
-  modePillGroup.visible=false;hoveredModePill=false;hoveredModeMain=false;hoveredModeRecAll=false;hoveredModeInfo=false;hoveredModeFence=false;hoveredModeClear=false;hoveredModeColor=false;modePillPokeSince=null;modePillPokeConsumed=false;modePillCooldownUntil=0;lastModePillKey='';modeRecAllPokeSince=null;modeRecAllPokeConsumed=false;modeRecAllCooldownUntil=0;lastModeRecAllKey='';modeFencePokeSince=null;modeFencePokeConsumed=false;modeFenceCooldownUntil=0;lastModeFenceKey='';modeClearPokeSince=null;modeClearPokeConsumed=false;modeClearCooldownUntil=0;lastModeClearKey='';modeColorPokeSince=null;modeColorPokeConsumed=false;modeColorCooldownUntil=0;lastModeColorKey='';turboBarSprite.visible=false;lastTurboBarKey='';
+  modePillGroup.visible=false;hoveredModePill=false;hoveredModeDev=false;hoveredModeMain=false;hoveredModeRecAll=false;hoveredModeInfo=false;hoveredModeFence=false;hoveredModeClear=false;hoveredModeColor=false;modeDevPokeSince=null;modeDevPokeConsumed=false;modeDevCooldownUntil=0;lastModeDevKey='';modePillPokeSince=null;modePillPokeConsumed=false;modePillCooldownUntil=0;lastModePillKey='';modeRecAllPokeSince=null;modeRecAllPokeConsumed=false;modeRecAllCooldownUntil=0;lastModeRecAllKey='';modeFencePokeSince=null;modeFencePokeConsumed=false;modeFenceCooldownUntil=0;lastModeFenceKey='';modeClearPokeSince=null;modeClearPokeConsumed=false;modeClearCooldownUntil=0;lastModeClearKey='';modeColorPokeSince=null;modeColorPokeConsumed=false;modeColorCooldownUntil=0;lastModeColorKey='';turboBarSprite.visible=false;lastTurboBarKey='';
   modeHelpOpen=false;modeHelpSprite.visible=false;modeInfoPokeSince=null;modeInfoPokeConsumed=false;modeInfoCooldownUntil=0;lastModeInfoKey='';lastModeHelpKey='';
   devDockGroup.visible=false;hoveredDevDock=false;resetDevDockPoke();
   session=null;space=null;floorSpace=null;profile=null;extraScanActive=false;recordAllActive=false;lastMotionState=null;lastObs=null;lastObsAtMs=0;reanchorConfirmUntil=0;lightScoreHistory.length=0;lightLast=null;lightLastAt=0;resetAnchorStability();
@@ -9343,6 +11907,8 @@ async function toggleExtraScan(){
     extraScanActive=false;recordAllActive=false;lastModeRecAllKey='';history=[];obsBuffer.clear();capture.stop();scanLiveLine='restart measure';
     tagHandCoupler.reset();tagPredictor.reset();scan.reset();handHistory.clear();
     liveTouchLoaderActive=false;
+    hideTagRingMenu();
+    tagRingState.hoveredTagId=null;
     for(const e of movableTools.values()){
       e.pendingTrail.discard();
       resetDisplayErrorOffset(e);
@@ -9353,8 +11919,9 @@ async function toggleExtraScan(){
         e.lastRecLineMatrix=null;e.lastRecFrameMatrix=null;
       }
       if(e.recording){
-        e.recording=false;e.lastRecLineMatrix=null;e.lastRecFrameMatrix=null;
-        drawRecOrbPill(e,false,false);
+        e.recording=false;e.lastRecLineMatrix=null;e.lastRecFrameMatrix=null;e.lastRecAtMs=0;
+        if(e.lineCount>0)e.pendingTrailBreak=true;
+        enqueueTrailRederive(e);
       }
       clearMovableWake(e);
       // Keep only currently visible tags anchored in MEASURE; vanished tags leave no ghost frames (their paths & Time-Copies stay inspectable).
@@ -9377,22 +11944,16 @@ async function toggleExtraScan(){
         e.currentPose=null;
       }
       e.handCoupled=false;e.coupledHand=null;
-      e.recOrbVisible=false;
-      recOrbBatch.setVisible(e.recOrbSlot,false);
-      badgeMesh.setQuadVisible(e.recPillSlot,false);
-      e.markOrbVisible=false;
-      recOrbBatch.setVisible(e.markOrbSlot,false);
-      badgeMesh.setQuadVisible(e.markPillSlot,false);
-      e.markHoldSince=null;e.markHoldConsumed=false;
-      e.recHoldSince=null;e.recHoldConsumed=false;
+      e.ringHandNear=false;
     }
     syncStaticTagBadges();
     lastMeasureTrailFocusKey='';
     syncMeasurementTrailFocus({force:true});
     playModeTick('measure');
-    status('MEASURE mode · camera OFF (90 FPS)');
-    showHudToast('■ MEASURE MODE · 90 FPS','#22c55e');
+    status(`MEASURE mode · camera OFF (90 Hz render · ${APP_BUILD})`);
+    showHudToast(`■ MEASURE MODE · 90 Hz · ${APP_BUILD}`,'#22c55e');
   }else{
+    exitTrailZoom({immediate:true});
     extraScanActive=true;obsBuffer.clear();tagHandCoupler.reset();tagPredictor.reset();scan.reset();scanLiveLine='restart scan';handHistory.clear();
     lastMeasureTrailFocusKey='';
     syncMeasurementTrailFocus({force:true});
@@ -9405,7 +11966,7 @@ async function toggleExtraScan(){
       }
     }
     playModeTick('scan');
-    status('SCAN mode ON · Auto-Lock + Follow, Pin icon = Time-Copy, ● = path');
+    status('SCAN mode ON · Auto-Lock + Follow · Hover tag → slide into 9h Record / 3h Time-Copy');
     showHudToast('● SCAN MODE · AUTO-LOCK','#22d3ee');
     if(!await capture.start()){
       extraScanActive=false;
@@ -9529,13 +12090,14 @@ try{
       const decided=scan.settings({
         stage,profile,rigTagIds:rig.tools[0].tags.map(t=>t.id),history,
         nowMs:performance.now(),xrTimeMs:lastXrTime,quality:q,
-        fastScan:fast,recordAll:recordAllActive,headAngDegPerSec:smoothedHeadAngDegS,
+        fastScan:fast,recordAll:recordAllActive,captureProfile:REC_MAX_HZ===0?'max':'balanced',headAngDegPerSec:smoothedHeadAngDegS,
         extraPriorPoints:scanPriorPoints(),
         cameraModel:lastObs?.cameraModel||profile?.K||null,
       });
       return {
         horizontalFovDeg:65,printScale:1,maxLongEdge:1280,experimentalCalibration:profile,
         ...decided,
+        ...(REC_MAX_HZ===0&&extraScanActive?{maxHz:0}:null),
       };
     },
     onError:e=>{diagnostics?.errors.push({at:performance.now(),message:e.message});scanLiveLine=`fault ${e.message}`;status(e.message);},
@@ -9570,7 +12132,10 @@ try{
         preprocessMs:sample.workerPreprocessMs,poseFitMs:sample.poseFitMs,captureLagMs:lag,capturedInRvfc:sample.capturedInRvfc,
         readbackMode:sample.readbackMode,metadataMediaTimeDeltaS:sample.metadataMediaTimeDeltaS,
         mode:curPhase!=='ready'?'calibrating':(extraScanActive?'scan':'measure'),
+        measuredCameraHz:sample.measuredCameraHz??null,measuredSubmitHz:sample.measuredSubmitHz??null,measuredDetectHz:sample.measuredDetectHz??null,
+        requestedMaxHz:sample.requestedMaxHz??null,
       };
+      lastRates={cameraHz:sample.measuredCameraHz??null,detectHz:sample.measuredDetectHz??null,submitHz:sample.measuredSubmitHz??null};
       const detIds=[...(observation.tags||[]).map(t=>t.id),...(observation.unassignedDetections||[]).map(d=>d.id)];
       const focusBefore=scan.focusIds();
       scan.noteObservation({observation,sample,nowMs:now,headAngDegPerSec:smoothedHeadAngDegS,scanning:extraScanActive});
@@ -9716,7 +12281,7 @@ try{
 
   $('download').onclick=()=>{
     if(!lastDiagnostics)return;
-    const blob=new Blob([JSON.stringify(lastDiagnostics,null,2)],{type:'application/json'});
+    const blob=new Blob([JSON.stringify({...lastDiagnostics,rawRecordings:lastRawRecordings})],{type:'application/json'});
     const a=document.createElement('a');
     a.href=URL.createObjectURL(blob);
     a.download=`webxr-apriltag-diag-${new Date().toISOString().replace(/[:.]/g,'-')}.json`;
@@ -9776,7 +12341,7 @@ try{
       appliedFoveation=null;lastQualityState=adaptiveQuality.state();
       hasPrevViewerPose=false;smoothedHeadAngDegS=0;smoothedHeadLinMS=0;leftMidPinchSince=null;rightMidPinchSince=null;perimeterOfferSuppressed=false;
       trailColorMode=currentTrailColorMode();
-      lastModePillKey='';modePillGroup.visible=false;hoveredModePill=false;hoveredModeMain=false;hoveredModeRecAll=false;hoveredModeInfo=false;hoveredModeFence=false;hoveredModeClear=false;hoveredModeColor=false;modePillPokeSince=null;modePillPokeConsumed=false;modePillCooldownUntil=0;modeRecAllPokeSince=null;modeRecAllPokeConsumed=false;modeRecAllCooldownUntil=0;lastModeRecAllKey='';modeFencePokeSince=null;modeFencePokeConsumed=false;modeFenceCooldownUntil=0;lastModeFenceKey='';modeClearPokeSince=null;modeClearPokeConsumed=false;modeClearCooldownUntil=0;lastModeClearKey='';modeColorPokeSince=null;modeColorPokeConsumed=false;modeColorCooldownUntil=0;lastModeColorKey='';turboBarSprite.visible=false;lastTurboBarKey='';
+      lastModePillKey='';modePillGroup.visible=false;hoveredModePill=false;hoveredModeDev=false;hoveredModeMain=false;hoveredModeRecAll=false;hoveredModeInfo=false;hoveredModeFence=false;hoveredModeClear=false;hoveredModeColor=false;modeDevPokeSince=null;modeDevPokeConsumed=false;modeDevCooldownUntil=0;lastModeDevKey='';modePillPokeSince=null;modePillPokeConsumed=false;modePillCooldownUntil=0;modeRecAllPokeSince=null;modeRecAllPokeConsumed=false;modeRecAllCooldownUntil=0;lastModeRecAllKey='';modeFencePokeSince=null;modeFencePokeConsumed=false;modeFenceCooldownUntil=0;lastModeFenceKey='';modeClearPokeSince=null;modeClearPokeConsumed=false;modeClearCooldownUntil=0;lastModeClearKey='';modeColorPokeSince=null;modeColorPokeConsumed=false;modeColorCooldownUntil=0;lastModeColorKey='';turboBarSprite.visible=false;lastTurboBarKey='';
       modeHelpOpen=false;modeHelpSprite.visible=false;modeInfoPokeSince=null;modeInfoPokeConsumed=false;modeInfoCooldownUntil=0;lastModeInfoKey='';lastModeHelpKey='';
       devDockGroup.visible=false;hoveredDevDock=false;resetDevDockPoke();
       hudPanelsVisible=false;hudDragState=null;resetHudCache();perfTracker.reset();
@@ -9813,6 +12378,7 @@ try{
           // Priority 1: Pinch/Trigger on a pinned card's red [×] close orb removes that pin.
           if(hoveredClosePinKey){unpinWaypoint(hoveredClosePinKey);return;}
           // Priority 1b: Pinch/Trigger while hovering the anchored Origin Bar 2-row dock buttons.
+          if(hoveredModeDev){toggleDevMode();return;}
           if(hoveredModeInfo){toggleModeHelp(now);return;}
           if(hoveredModeRecAll){toggleRecordAll();return;}
           if(hoveredModeFence){togglePerimeterFence(now);return;}
@@ -9936,8 +12502,10 @@ try{
     const frameInputs=collectFrameInputs(frame,renderWorld,pose);
     if(renderWorld)recordHandsInL(frameInputs,renderWorld,time);
 
+    let drainedCount=0;
     if(profile){
       const drained=obsBuffer.drain(history,profile,now);
+      drainedCount=drained.length;
       if(anPhase==='collecting'||anPhase==='ready'){
         for(const item of drained){
           const tool=item.observation.tools[0];
@@ -9977,6 +12545,15 @@ try{
     }
     recordAnchorStability(world);
     stepLiveTagSmoothing(now,dtSec,time);
+    if(pendingTrailRederives.size>0){
+      const frameBusy=drainedCount>0||(performance.now()-now>5.5);
+      if(!frameBusy||rederiveDeferFrames>=3){
+        rederiveDeferFrames=0;
+        stepTrailRederiveQueue();
+      }else{
+        rederiveDeferFrames++;
+      }
+    }
     probeProximity.clear();
     hudRayDot.visible=false;
     hudRayDotMat.color.setHex(0xfde047);
@@ -9986,6 +12563,7 @@ try{
     syncMeasurementTrailFocus();
     updateTlPerimeterOffer(frameInputs,renderWorld,anPhase,asPhase,now);
     updateModeAnchorPill(frameInputs,renderWorld,anPhase,asPhase,now);
+    flushRawDots();
     updateDevDock(frameInputs,renderWorld,anPhase,asPhase,now);
     updateSpatialPortals(frameInputs,renderWorld,anPhase,asPhase,now,pose);
     updateLeaveConfirm(frameInputs,pose,now,renderWorld);
@@ -10009,7 +12587,7 @@ try{
 
     // Bare-hand Two-Mode Architecture (SCAN <-> MEASURE) + Gated Wrist Menu (MEASURE only, zero Quest-OS conflict):
     // • Left Index+Thumb stays 100% free for the Meta Quest OS menu everywhere.
-    // • Direct 1-Handed Shortcuts: Left Fist Hold (0.85 s) toggles SCAN <-> MEASURE; Right Fist Hold (0.80 s) toggles REC ALL.
+    // • Direct 1-Handed Shortcuts: Left Fist Hold (0.42 s) toggles SCAN <-> MEASURE; Right Fist Hold (0.42 s) toggles REC ALL.
     // • Wrist Menus (Left: HUD / ● REC ALL / TRAIL / ↺ CLEAR ALL; Right: Q / RANGE / ↺ RECALIBRATE) are active ONLY in MEASURE mode
     //   and completely hidden/disabled in SCAN mode so nothing gets in the way while scanning or recording.
     let ringShown=false,labelsShown=false,gazeShown=false,leftFistActiveForCursor=false,rightFistActiveForCursor=false;
@@ -10017,6 +12595,10 @@ try{
     fingerBadgeMid.sprite.visible=false;
     fingerBadgeRing.sprite.visible=false;
     fingerBadgePinky.sprite.visible=false;
+    fingerBadgeThumb.sprite.visible=false;
+    wristModeLeft.sprite.visible=false;
+    wristLockLeft.visible=false;wristLockRight.visible=false;
+    wristModeRight.sprite.visible=false;
     fingerBadgeRightMid.sprite.visible=false;
     fingerBadgeRightRing.sprite.visible=false;
     fingerBadgeRightPinky.sprite.visible=false;
@@ -10037,7 +12619,7 @@ try{
       const jt=getJ('thumb-tip'),ji=getJ('index-finger-tip'),jm=getJ('middle-finger-tip'),jr=getJ('ring-finger-tip'),jp=getJ('pinky-finger-tip');
       const jw=getJ('wrist'),jim=getJ('index-finger-metacarpal'),jpm=getJ('pinky-finger-metacarpal');
       const jMidProx=getJ('middle-finger-phalanx-proximal');
-      let inView=false,fistInView=false,palmDot=-1,innerWristPos=null,fistPose=null,nextPrev=prevWrist,speed=prevSpeed;
+      let inView=false,fistInView=false,palmDot=-1,innerWristPos=null,knucklePos=null,fistPose=null,nextPrev=prevWrist,speed=prevSpeed;
       if(jw){
         const wp=jw.transform.position;
         if(prevWrist&&now>prevWrist.atMs){
@@ -10090,8 +12672,16 @@ try{
         palmDot=(unx*ex+uny*ey+unz*ez)/eLen;
         // Inner wrist dot sits 2.2 cm off the inner wrist along palm normal.
         innerWristPos=[w.x+unx*0.022,w.y+uny*0.022,w.z+unz*0.022];
+        // Fist pill anchor: first third of the palm from the 4 knuckle joints toward the wrist, lifted off the palm side.
+        const kj=['index','middle','ring','pinky'].map(n=>getJ(`${n}-finger-phalanx-proximal`)).filter(Boolean);
+        if(kj.length>=3){
+          let cx=0,cy=0,cz=0;
+          for(const j of kj){cx+=j.transform.position.x;cy+=j.transform.position.y;cz+=j.transform.position.z;}
+          cx/=kj.length;cy/=kj.length;cz/=kj.length;
+          knucklePos=[cx+(w.x-cx)*0.30+unx*0.026,cy+(w.y-cy)*0.30+uny*0.026,cz+(w.z-cz)*0.30+unz*0.026];
+        }
       }
-      return {jt,ji,jm,jr,jp,jw,jMidProx,inView,fistInView,palmDot,innerWristPos,fistPose,nextPrev,speed};
+      return {jt,ji,jm,jr,jp,jw,jMidProx,inView,fistInView,palmDot,innerWristPos,knucklePos,fistPose,nextPrev,speed};
     };
 
     if(pose){
@@ -10131,7 +12721,13 @@ try{
 
       const openPills=[];
 
-      if(extraScanActive){
+      const zoomPinchSt=measurePinchCtrl.getState();
+      const zoomGrabBusy=Boolean(
+        zoomPinchSt.grabMode!=='none'||zoomPinchSt.twoHandConfirming||zoomPinchSt.leftGripReady||zoomPinchSt.rightGripReady
+      );
+      const wristMenuBlocked=extraScanActive||zoomGrabBusy;
+
+      if(wristMenuBlocked){
         leftMenuOpenUntil=0;rightMenuOpenUntil=0;
         leftPalmDwellSince=null;rightPalmDwellSince=null;leftDotTapSince=null;rightDotTapSince=null;
         leftMidPinchSince=null;leftRingPinchSince=null;leftPinkyPinchSince=null;rightMidPinchSince=null;rightRingPinchSince=null;rightPinkyPinchSince=null;
@@ -10139,13 +12735,23 @@ try{
       }
 
       if(leftInfo){
-        const {jt,ji,jm,jr,jp,jMidProx,inView,fistInView,palmDot,innerWristPos,fistPose,speed}=leftInfo;
+        const {jt,ji,jm,jr,jp,jMidProx,inView,fistInView,palmDot,innerWristPos,knucklePos,fistPose,speed}=leftInfo;
         const fistPostureActive=Boolean(fistPose?.isFist||fistPose?.isHeldFist);
         leftFistActiveForCursor=fistPostureActive;
+        if(extraScanActive&&inView&&palmDot>0.48&&innerWristPos&&!fistPostureActive){labelsShown=true;wristLockLeft.visible=true;wristLockLeft.position.set(innerWristPos[0],innerWristPos[1],innerWristPos[2]);}
+        if(inView&&knucklePos&&palmDot>0.4&&!fistPostureActive&&rightIdxPos&&!leaveConfirmState){
+          // Tap alternative to the fist: poke the pill with the other index finger.
+          openPills.push({id:'l-fist',probeId:'hand:right',pos:knucklePos,poker:rightIdxPos,color:extraScanActive?0x4ade80:0xfacc15,action:()=>{
+            leftHandCooldownUntil=now+900;leftMenuOpenUntil=0;
+            leftFistFlashToScan=!extraScanActive;leftFistFlashPos=knucklePos.slice();leftFistFlashUntil=now+320;
+            toggleExtraScan();
+          }});
+        }
+        if(inView&&knucklePos&&(palmDot>0.4||fistPostureActive)){labelsShown=true;showWristMode(wristModeLeft,knucklePos,extraScanActive?'FIST · SCAN':'FIST · MEASURE',extraScanActive?'#facc15':'#4ade80',0,false,extraScanActive);}
         const dWristDot=pDist(rightIdxPos,innerWristPos);
 
-        // 1. Left Wrist Menu (MEASURE mode ONLY — completely suppressed in SCAN mode).
-        if(!extraScanActive){
+        // 1. Left Wrist Menu (MEASURE mode ONLY — blocked while gripping/zooming; opens ONLY by tapping the wrist dot, never by palm gaze).
+        if(!wristMenuBlocked){
           const allowWristDot=canScan&&inView&&palmDot>0.48&&!fistPostureActive&&now>=leftMenuOpenUntil;
           if(allowWristDot&&innerWristPos){
             recordProbeProximity('hand:right',dWristDot);
@@ -10168,31 +12774,18 @@ try{
             leftDotTapSince=null;
           }
 
-          if(canScan&&inView&&palmDot>0.72&&speed<0.14&&!fistPostureActive){
-            if(leftPalmDwellSince==null)leftPalmDwellSince=now;
-            const elapsed=now-leftPalmDwellSince;
-            if(elapsed>=PALM_DWELL_MS){
-              leftMenuOpenUntil=Math.max(leftMenuOpenUntil,now+MENU_GRACE_MS);
-            }else if(now>=leftMenuOpenUntil&&elapsed>=PALM_GAZE_DEADZONE_MS&&innerWristPos){
-              const prog=(elapsed-PALM_GAZE_DEADZONE_MS)/(PALM_DWELL_MS-PALM_GAZE_DEADZONE_MS);
-              drawWristGazeCircle(prog,'#38bdf8');
-              wristGazeSprite.position.set(innerWristPos[0],innerWristPos[1],innerWristPos[2]);
-              gazeShown=true;
-            }
-          }else{
-            leftPalmDwellSince=null;
-          }
+          leftPalmDwellSince=null;
           if(now<leftMenuOpenUntil&&inView&&palmDot>0.45&&!fistPostureActive){
             leftMenuOpenUntil=Math.max(leftMenuOpenUntil,now+MENU_GRACE_MS);
           }
         }
         // (Left-middle SCAN recording dot removed on purpose.)
 
-        const leftMenuOpen=canScan&&!extraScanActive&&now<leftMenuOpenUntil;
+        const leftMenuOpen=canScan&&!wristMenuBlocked&&now<leftMenuOpenUntil;
         leftPalmFacingViewer=Boolean(inView&&palmDot>0.65);
         leftMenuOpenNow=leftMenuOpen;
 
-        // 2. Hardened Direct 1-Handed SCAN <-> MEASURE Switch: Frontal Left Fist Hold (0.85 s, strict curl + centered view + away from tags).
+        // 2. Hardened Direct 1-Handed SCAN <-> MEASURE Switch: Frontal Left Fist Hold (0.60 s, strict curl + centered view + away from tags).
         let leftNearTag=false;
         if(frameInputs.invWorld&&fistPose?.fistCenter){
           const fcL=worldPointToL(frameInputs.invWorld,fistPose.fistCenter[0],fistPose.fistCenter[1],fistPose.fistCenter[2]);
@@ -10221,14 +12814,11 @@ try{
           leftFistFlashUntil=now+320;
           toggleExtraScan();
         }
-        if(fistRes.showVisual&&!fistRes.triggered&&fistPose?.fistCenter){
-          fistProgressSprite.visible=true;
-          fistProgressSprite.position.set(fistPose.fistCenter[0]+ux*1.8,fistPose.fistCenter[1]+uy*1.8,fistPose.fistCenter[2]+uz*1.8);
-          drawFistProgressBadge(fistRes.progress,!extraScanActive,false);
-        }else if(now<leftFistFlashUntil&&leftFistFlashPos){
-          fistProgressSprite.visible=true;
-          fistProgressSprite.position.set(leftFistFlashPos[0],leftFistFlashPos[1],leftFistFlashPos[2]);
-          drawFistProgressBadge(1,leftFistFlashToScan,true);
+        if(fistRes.showVisual&&!fistRes.triggered&&knucklePos){
+          const toScan=!extraScanActive;
+          showWristMode(wristModeLeft,knucklePos,toScan?'→ SCAN':'→ MEASURE',toScan?'#facc15':'#4ade80',fistRes.progress,false);
+        }else if(now<leftFistFlashUntil&&knucklePos){
+          showWristMode(wristModeLeft,knucklePos,leftFistFlashToScan?'✓ SCAN':'✓ MEASURE',leftFistFlashToScan?'#facc15':'#4ade80',1,true);
         }
 
         // 3. Left Menu Middle (● REC ALL), Ring (TRAIL: ID / TURBO) & Pinky (↺ CLEAR ALL) ONLY work while in MEASURE mode with Wrist Menu open (keeps Perimeter Fence intact).
@@ -10265,11 +12855,27 @@ try{
         if(leftMenuOpen){
           const trailColorLabel=trailColorMode==='speed'?'TRAIL: TURBO':'TRAIL: ID';
           const trailColorAccent=trailColorMode==='speed'?'#f97316':'#38bdf8';
-          const pHudL=placePill(fingerBadgeIdx,ji,canScan,hudPanelsVisible?'HUD OFF':'HUD ON','#c084fc',wristPillPokeId==='l-hud');
           const pMidL=placePill(fingerBadgeMid,jm,canScan,'● REC ALL','#ef4444',activeFinger==='mid'||wristPillPokeId==='l-rec-all');
           const pColorL=placePill(fingerBadgeRing,jr,canScan,trailColorLabel,trailColorAccent,activeFinger==='ring'||wristPillPokeId==='l-color');
           const pPinky=placePill(fingerBadgePinky,jp,canScan,'↺ CLEAR ALL','#fbbf24',activeFinger==='pinky'||wristPillPokeId==='l-pinky');
-          if(pHudL)openPills.push({id:'l-hud',probeId:'hand:right',pos:pHudL,poker:rightIdxPos,color:0xc084fc,action:()=>{leftMenuOpenUntil=0;leftHandCooldownUntil=now+900;hudPanelsVisible=!hudPanelsVisible;if(hudPanelsVisible)resetHudCache();else hudDragState=null;playModeTick('pin');showHudToast(hudPanelsVisible?'HUD SHOWN':'HUD HIDDEN','#c084fc',1400);}});
+          let pExitL=null;
+          if(innerWristPos){
+            const wr=leftHandInput?leftHandInput.getJoint('wrist'):null;
+            let ex=innerWristPos[0]+ux,ey=innerWristPos[1]+uy,ez=innerWristPos[2]+uz;
+            if(wr&&jMidProx){
+              const wp=wr.transform.position,mp=jMidProx.transform.position;
+              const fx=wp.x-mp.x,fy=wp.y-mp.y,fz=wp.z-mp.z,fl=Math.hypot(fx,fy,fz)||1;
+              ex+=fx/fl*0.055;ey+=fy/fl*0.055;ez+=fz/fl*0.055;
+            }
+            fingerBadgeThumb.sprite.visible=true;labelsShown=true;
+            fingerBadgeThumb.sprite.position.set(ex,ey,ez);
+            const hotEx=wristPillPokeId==='l-exit';
+            const scE=hotEx?1.24:1.0;
+            fingerBadgeThumb.sprite.scale.set(0.047*scE,0.0145*scE,1);
+            drawFingerPill(fingerBadgeThumb,'⏻ EXIT','#f87171',hotEx);
+            pExitL=[ex,ey,ez];
+          }
+          if(pExitL)openPills.push({id:'l-exit',probeId:'hand:right',pos:pExitL,poker:rightIdxPos,color:0xf87171,action:()=>{leftMenuOpenUntil=0;leftHandCooldownUntil=now+900;openExitConfirm();}});
           if(pMidL)openPills.push({id:'l-rec-all',probeId:'hand:right',pos:pMidL,poker:rightIdxPos,color:0xef4444,action:()=>{leftMenuOpenUntil=0;leftHandCooldownUntil=now+900;setRecordAllActive(true);}});
           if(pColorL)openPills.push({id:'l-color',probeId:'hand:right',pos:pColorL,poker:rightIdxPos,color:trailColorMode==='speed'?0xf97316:0x38bdf8,action:()=>{leftMenuOpenUntil=0;leftHandCooldownUntil=now+900;toggleTrailColorMode();}});
           if(pPinky)openPills.push({id:'l-pinky',probeId:'hand:right',pos:pPinky,poker:rightIdxPos,color:0xf59e0b,action:()=>{leftMenuOpenUntil=0;leftHandCooldownUntil=now+900;clearAllUserItems();}});
@@ -10282,9 +12888,20 @@ try{
       }
 
       if(rightInfo){
-        const {jt,ji,jm,jr,jp,inView,fistInView,palmDot,innerWristPos,fistPose,speed}=rightInfo;
-        if(!extraScanActive){
-          const showRightDot=inView&&palmDot>0.45&&now>=rightMenuOpenUntil&&Boolean(innerWristPos);
+        const {jt,ji,jm,jr,jp,inView,fistInView,palmDot,innerWristPos,knucklePos,fistPose,speed}=rightInfo;
+        const rFistNow=Boolean(fistPose?.isFist||fistPose?.isHeldFist);
+        if(extraScanActive&&inView&&palmDot>0.48&&innerWristPos&&!rFistNow){labelsShown=true;wristLockRight.visible=true;wristLockRight.position.set(innerWristPos[0],innerWristPos[1],innerWristPos[2]);}
+        if(inView&&knucklePos&&palmDot>0.4&&!rFistNow&&leftIdxPos&&!leaveConfirmState){
+          openPills.push({id:'r-fist',probeId:'hand:left',pos:knucklePos,poker:leftIdxPos,color:recordAllActive?0x7dd3fc:0xef4444,action:()=>{
+            rightHandCooldownUntil=now+900;rightMenuOpenUntil=0;
+            rightFistFlashToRecAll=!recordAllActive;rightFistFlashPos=knucklePos.slice();rightFistFlashUntil=now+320;
+            toggleRecordAll();
+          }});
+        }
+        if(inView&&knucklePos&&(palmDot>0.4||rFistNow)){labelsShown=true;showWristMode(wristModeRight,knucklePos,recordAllActive?'FIST · REC ALL':'FIST · IDLE',recordAllActive?'#ef4444':'#7dd3fc',0,false,recordAllActive);}
+        if(rFistNow)rightMenuOpenUntil=0;
+        if(!wristMenuBlocked){
+          const showRightDot=!rFistNow&&inView&&palmDot>0.45&&now>=rightMenuOpenUntil&&Boolean(innerWristPos);
           if(showRightDot){
             rightWristDot.visible=true;
             rightWristDot.position.set(innerWristPos[0],innerWristPos[1],innerWristPos[2]);
@@ -10307,20 +12924,7 @@ try{
             rightDotTapSince=null;
           }
 
-          if(inView&&palmDot>0.72&&speed<0.14){
-            if(rightPalmDwellSince==null)rightPalmDwellSince=now;
-            const elapsed=now-rightPalmDwellSince;
-            if(elapsed>=PALM_DWELL_MS){
-              rightMenuOpenUntil=Math.max(rightMenuOpenUntil,now+MENU_GRACE_MS);
-            }else if(!gazeShown&&now>=rightMenuOpenUntil&&elapsed>=PALM_GAZE_DEADZONE_MS&&innerWristPos){
-              const prog=(elapsed-PALM_GAZE_DEADZONE_MS)/(PALM_DWELL_MS-PALM_GAZE_DEADZONE_MS);
-              drawWristGazeCircle(prog,'#c084fc');
-              wristGazeSprite.position.set(innerWristPos[0],innerWristPos[1],innerWristPos[2]);
-              gazeShown=true;
-            }
-          }else{
-            rightPalmDwellSince=null;
-          }
+          rightPalmDwellSince=null;
           if(now<rightMenuOpenUntil&&inView&&palmDot>0.45){
             rightMenuOpenUntil=Math.max(rightMenuOpenUntil,now+MENU_GRACE_MS);
           }
@@ -10336,10 +12940,10 @@ try{
             rightRingPinchSince=null;rightPinkyPinchSince=null;rightActive='mid';
             if(rightMidPinchSince==null)rightMidPinchSince=now;
             const p=Math.min(1,(now-rightMidPinchSince)/HOLD_MS);
-            showRingAt(jt,jm,0x38bdf8,p);
+            showRingAt(jt,jm,0xc084fc,p);
             if(p>=1){
               rightMidPinchSince=null;rightHandCooldownUntil=now+1000;
-              cycleHandGlow();
+              toggleHudPanels();
             }
           }else if(dRightRing<PINCH_DIST&&dRightRing<=dRightPinky){
             rightMidPinchSince=null;rightPinkyPinchSince=null;rightActive='ring';
@@ -10363,13 +12967,13 @@ try{
             rightMidPinchSince=null;rightRingPinchSince=null;rightPinkyPinchSince=null;
           }
           if(rightMenuOpen){
-            const qText=`GLOW: ${HAND_GLOW_LEVELS[handGlowLevel]}`;
-            const pQual=placePill(fingerBadgeRightMid,jm,true,qText,'#38bdf8',rightActive==='mid'||wristPillPokeId==='r-qual');
+            const qText=hudPanelsVisible?'HUD OFF':'HUD ON';
+            const pQual=placePill(fingerBadgeRightMid,jm,true,qText,'#c084fc',rightActive==='mid'||wristPillPokeId==='r-qual');
             const devText=devModeEnabled?'DEV: ON':'DEV: OFF';
             const devCol=devModeEnabled?'#c084fc':'#94a3b8';
             const pDev=placePill(fingerBadgeRightRing,jr,true,devText,devCol,rightActive==='ring'||wristPillPokeId==='r-dev');
             const pRecal=placePill(fingerBadgeRightPinky,jp,true,'↺ RECALIBRATE','#fbbf24',rightActive==='pinky'||wristPillPokeId==='r-recal');
-            if(pQual)openPills.push({id:'r-qual',probeId:'hand:left',pos:pQual,poker:leftIdxPos,color:0x38bdf8,action:()=>{rightMenuOpenUntil=0;rightHandCooldownUntil=now+900;cycleHandGlow();}});
+            if(pQual)openPills.push({id:'r-qual',probeId:'hand:left',pos:pQual,poker:leftIdxPos,color:0xc084fc,action:()=>{rightMenuOpenUntil=0;rightHandCooldownUntil=now+900;toggleHudPanels();}});
             if(pDev)openPills.push({id:'r-dev',probeId:'hand:left',pos:pDev,poker:leftIdxPos,color:0xc084fc,action:()=>{rightMenuOpenUntil=0;rightHandCooldownUntil=now+900;toggleDevMode();}});
             if(pRecal)openPills.push({id:'r-recal',probeId:'hand:left',pos:pRecal,poker:leftIdxPos,color:0xf59e0b,action:()=>{rightMenuOpenUntil=0;rightHandCooldownUntil=now+1400;triggerRecalibrate();}});
           }
@@ -10409,24 +13013,10 @@ try{
           rightFistFlashUntil=now+320;
           toggleRecordAll();
         }
-        if(!fistProgressSprite.visible&&rFistRes.showVisual&&!rFistRes.triggered&&fistPose?.fistCenter){
-          fistProgressSprite.visible=true;
-          fistProgressSprite.position.set(fistPose.fistCenter[0]+ux*1.8,fistPose.fistCenter[1]+uy*1.8,fistPose.fistCenter[2]+uz*1.8);
-          drawFistProgressBadge(rFistRes.progress,{
-            label:!recordAllActive?'REC ALL':'STOP ALL',
-            accent:!recordAllActive?'#ef4444':'#22c55e',
-            symbol:!recordAllActive?'●':'■',
-            done:false,
-          });
-        }else if(!fistProgressSprite.visible&&now<rightFistFlashUntil&&rightFistFlashPos){
-          fistProgressSprite.visible=true;
-          fistProgressSprite.position.set(rightFistFlashPos[0],rightFistFlashPos[1],rightFistFlashPos[2]);
-          drawFistProgressBadge(1,{
-            label:rightFistFlashToRecAll?'REC ALL':'STOP ALL',
-            accent:rightFistFlashToRecAll?'#ef4444':'#22c55e',
-            symbol:rightFistFlashToRecAll?'●':'■',
-            done:true,
-          });
+        if(rFistRes.showVisual&&!rFistRes.triggered&&knucklePos){
+          showWristMode(wristModeRight,knucklePos,!recordAllActive?'→ REC ALL':'→ STOP ALL',!recordAllActive?'#ef4444':'#7dd3fc',rFistRes.progress,false);
+        }else if(now<rightFistFlashUntil&&knucklePos){
+          showWristMode(wristModeRight,knucklePos,rightFistFlashToRecAll?'✓ REC ALL':'✓ STOP ALL',rightFistFlashToRecAll?'#ef4444':'#7dd3fc',1,true);
         }
       }else{
         rightFistToggle.update({pose:null,inView:false,enabled:false,nowMs:now});
@@ -10438,6 +13028,12 @@ try{
       for(const item of openPills){
         const d=pDist(item.poker,item.pos);
         recordProbeProximity(item.probeId,d);
+        // Debounce: after a trigger a pill stays locked until the finger left it (> 5.5 cm) and the cooldown elapsed.
+        const lk=pillPokeLock.get(item.id);
+        if(lk){
+          if(d>0.055&&now>=lk.until)pillPokeLock.delete(item.id);
+          else continue;
+        }
         if(d<0.032&&d<pokedDist){pokedDist=d;poked=item;}
       }
       if(poked){
@@ -10446,6 +13042,7 @@ try{
         showRingAtPos(poked.pos[0],poked.pos[1],poked.pos[2],poked.color,prog);
         if(prog>=1){
           wristPillPokeId=null;wristPillPokeSince=0;
+          pillPokeLock.set(poked.id,{until:now+PILL_RELOCK_MS});
           poked.action();
         }
       }else{
@@ -10458,6 +13055,7 @@ try{
       leftPalmDwellSince=null;rightPalmDwellSince=null;leftDotTapSince=null;rightDotTapSince=null;
       wristPillPokeId=null;wristPillPokeSince=0;
     }
+    flushWristModes();
     handGestureRing.visible=ringShown;
     handLabelsGroup.visible=labelsShown;
     wristGazeSprite.visible=gazeShown;
@@ -10539,8 +13137,6 @@ try{
       }
     }
 
-    hold=nextExitHold(hold,xrExitPressed(session.inputSources).held,now);
-    if(hold.fire)end();
     if(!root.visible)updateAlarmSiren(false);
     if(root.visible){
       if(frameBatch.activeCount()>0||alertGlowBatch.activeCount()>0||fenceGroup.visible)frameShimmerUniforms.uTime.value=now*0.001;
@@ -10555,7 +13151,6 @@ try{
       nodeBatch.commit();
       zRingBatch.commit();
       closeOrbBatch.commit();
-      recOrbBatch.commit();
       axesBatch.commit();
       badgeMesh.updateBillboards(frameInputs.viewerRightL,frameInputs.viewerUpL);
       tagFaceMesh.commit();

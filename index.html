@@ -594,13 +594,20 @@
             </label>
           </div>
           <div class="adv-row">
+            <label class="adv-label">
+              Trail length per tag: <strong id="trailCapVal"></strong>
+              <input type="range" id="trailCap" min="3000" max="50000" step="1000" value="25000">
+              (applies to trails started after the change)
+            </label>
+          </div>
+          <div class="adv-row">
             <button type="button" id="download" class="btn-small" disabled>Download diagnostics JSON</button>
           </div>
           <p class="adv-note">
             <strong>Flow:</strong> Calibrate orbit → hold 5 L-angle frames to lock → starts in <code>SCAN</code>
             (camera on; <code>0.55 s</code> Time-Copies, <code>[● REC]</code> paths, 90 Hz hand coupling) →
-            switch to camera-off <code>MEASURE</code> (90 FPS hover &amp; pinch rails) via <code>[■ MEASURE]</code>,
-            Left Fist Hold (<code>0.85 s</code>), or Wrist Menu.
+            switch to camera-off <code>MEASURE</code> (90 Hz render hover &amp; pinch rails) via <code>[■ MEASURE]</code>,
+            Left Fist Hold (<code>0.42 s</code>), or Wrist Menu.
           </p>
         </div>
       </details>

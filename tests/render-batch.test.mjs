@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as THREE from '../vendor/three/three.module.js';
-import { createInstancedPool, createAxesBatch, createPathTubeMesh, createPathRibbonMesh } from '../src/render-batch.mjs';
+import { markAttributeRange, createInstancedPool, createAxesBatch, createPathTubeMesh, createPathRibbonMesh } from '../src/render-batch.mjs';
 import { createBadgeAtlas, createBillboardAtlasMesh, createOrientedAtlasMesh } from '../src/ui-atlas.mjs';
 
 test('createInstancedPool packs active visible instances, handles colors, rods, and reuses freed slots', () => {
@@ -714,6 +714,79 @@ test('createPathTubeMesh sortByFade orders low -> mid -> high opacity segments, 
     restored.push(Math.floor(idxArr[s * trisPerSeg] / 4));
   }
   assert.deepEqual(restored, [0, 1, 2, 3, 4, 5, 6]);
+
+  tube.dispose();
+  mat.dispose();
+});
+
+test('markAttributeRange and createPathTubeMesh emit tight updateRanges for incremental multi-tag recording (including breaks)', () => {
+  const rawAttr = new THREE.BufferAttribute(new Float32Array(100), 1);
+  markAttributeRange(rawAttr, 20, 10);
+  assert.equal(rawAttr.updateRanges.length, 1);
+  assert.deepEqual(rawAttr.updateRanges[0], { start: 20, count: 10 });
+  // Subsequent dirty slice before WebGL upload coalesces in-place into one bounding range
+  markAttributeRange(rawAttr, 50, 15);
+  assert.equal(rawAttr.updateRanges.length, 1);
+  assert.deepEqual(rawAttr.updateRanges[0], { start: 20, count: 45 });
+  rawAttr.clearUpdateRanges();
+  markAttributeRange(rawAttr, 90, 50); // clamped to array length 100
+  assert.deepEqual(rawAttr.updateRanges[0], { start: 90, count: 10 });
+
+  // Large 25,000-point capacity tube: incremental tail append must only mark the tail rings dirty
+  const cap = 25000;
+  const sides = 5;
+  const mat = new THREE.MeshBasicMaterial({ color: 0xffffff, vertexColors: true, transparent: true });
+  const tube = createPathTubeMesh(cap, mat, {
+    sides,
+    vertexColors: true,
+    dashAttribute: true,
+    fadeAttribute: true,
+    name: 'perf-partial-upload-tube',
+  });
+  const pts = new Float32Array(120 * 3);
+  const cols = new Float32Array(120 * 3).fill(0.8);
+  const fades = new Float32Array(120).fill(0.94);
+  const outside = new Uint8Array(120);
+  const breaks = new Uint8Array(120);
+  for (let i = 0; i < 120; i++) pts[i * 3] = i * 0.002;
+
+  const posAttr = tube.mesh.geometry.getAttribute('position');
+  const colAttr = tube.mesh.geometry.getAttribute('color');
+  const dashAttr = tube.mesh.geometry.getAttribute('aDash');
+  const fadeAttr = tube.mesh.geometry.getAttribute('aFade');
+  const idxAttr = tube.mesh.geometry.getIndex();
+
+  assert.equal(tube.syncFromPositions(pts, 100, { colors: cols, fades, outsideFlags: outside, breakFlags: breaks, fromIndex: 0 }), 99);
+  assert.equal(idxAttr.version, 0, 'unbroken initial sync must not dirty pre-built contiguous index buffer');
+  posAttr.clearUpdateRanges();
+  colAttr.clearUpdateRanges();
+  dashAttr.clearUpdateRanges();
+  fadeAttr.clearUpdateRanges();
+
+  // Simulate live append of point 100 with tail window fromIndex = 95 (6 rings: 95..100)
+  assert.equal(tube.syncFromPositions(pts, 101, { colors: cols, fades, outsideFlags: outside, breakFlags: breaks, fromIndex: 95 }), 100);
+  assert.deepEqual(posAttr.updateRanges[0], { start: 95 * sides * 3, count: 6 * sides * 3 });
+  assert.deepEqual(colAttr.updateRanges[0], { start: 95 * sides * 3, count: 6 * sides * 3 });
+  assert.deepEqual(dashAttr.updateRanges[0], { start: 95 * sides * 2, count: 6 * sides * 2 });
+  assert.deepEqual(fadeAttr.updateRanges[0], { start: 95 * sides, count: 6 * sides });
+  assert.equal(idxAttr.version, 0, 'unbroken incremental append must still not dirty index buffer');
+
+  // Now introduce a segment break at index 101, followed by points 102 and 103
+  breaks[101] = 1;
+  posAttr.clearUpdateRanges();
+  assert.equal(tube.syncFromPositions(pts, 102, { colors: cols, fades, outsideFlags: outside, breakFlags: breaks, fromIndex: 96 }), 100);
+  assert.equal(idxAttr.version, 0, 'break start point alone adds 0 segments so index buffer needs no upload yet');
+
+  // Point 102 starts the new segment 101->102 written into packed segment slot 100
+  assert.equal(tube.syncFromPositions(pts, 103, { colors: cols, fades, outsideFlags: outside, breakFlags: breaks, fromIndex: 97 }), 101);
+  assert.equal(idxAttr.version, 1);
+  assert.deepEqual(idxAttr.updateRanges[0], { start: 100 * sides * 6, count: 1 * sides * 6 });
+
+  idxAttr.clearUpdateRanges();
+  // Point 103 appends segment 102->103 at slot 101; tail re-check from 98 touches only slots 100..101 (never 0..99!)
+  assert.equal(tube.syncFromPositions(pts, 104, { colors: cols, fades, outsideFlags: outside, breakFlags: breaks, fromIndex: 98 }), 102);
+  assert.equal(idxAttr.updateRanges.length, 1);
+  assert.deepEqual(idxAttr.updateRanges[0], { start: 100 * sides * 6, count: 2 * sides * 6 });
 
   tube.dispose();
   mat.dispose();

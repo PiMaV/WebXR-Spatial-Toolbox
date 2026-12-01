@@ -5,15 +5,19 @@
   "versionNote": "Current M.E.S.S. L-angle print sheet series (v3.0); print sheet revisions may increment independently while exact file checksums and calibrated rig geometries remain pinned here.",
   "copiedWithoutModification": true,
   "idConvention": {
-    "summary": "Per 100-block in the M.E.S.S. AprilTag language (tag36h11), the hundreds digit selects the size class and tag edge length. IDs x00-x49 are generic (no assigned role; the user may use them freely). IDs x50-x99 are dedicated (fixed purpose with a known local geometry profile). Dedicated IDs without a profile are unassigned.",
+    "summary": "Per 100-block in the M.E.S.S. AprilTag convention (tag36h11), the hundreds digit selects the size class and tag edge length. IDs x00-x49 are generic (no assigned role; the user may use them freely). IDs x50-x99 are dedicated (fixed purpose with a known local geometry profile). From 400 upward both halves are generic large plates.",
     "genericRanges": {
+      "6mm": "100-149",
       "12mm": "200-249",
-      "20mm": "300-349"
+      "20mm": "300-349",
+      "80mm": "400-449",
+      "112mm": "450-499"
     },
     "dedicatedRanges": {
       "20mm": "350-359, 370-372"
     },
     "unassignedDedicatedRanges": {
+      "6mm": "150-199",
       "12mm": "250-299",
       "20mm": "360-369, 373-399"
     }
@@ -71,23 +75,13 @@
     },
     {
       "file": "print/tablet_200x150mm_370_371_372.pdf",
-      "role": "Compact 200 x 150 mm tablet / e-Ink printable target (L-angle 370/371/372)",
-      "sha256": "e2b3057afc5ca2e1867be0f16a508cfce1bef74862b0e20360a984d516a51bd8"
+      "role": "Compact 200 x 150 mm tablet / e-Ink printable target (L-angle 370/371/372 + generic demo pair 300/301)",
+      "sha256": "245e8a4c7f8edb0987a34be412380e92a292bca0b233930947bc94d1929fb5b4"
     },
     {
-      "file": "examples/assets/qr_eb_mess_icu.png",
-      "role": "Embedded M.E.S.S. QR asset (eb.mess.icu) rendered inside the tablet/e-Ink SVG target and PNG export",
-      "sha256": "e26f681c875c35a3f0187f46b8a00f189af059fd7d15bdb8092d04441071c3fa"
-    },
-    {
-      "file": "examples/assets/mess_icu.webp",
-      "role": "Embedded M.E.S.S. homepage preview card for the in-XR showcase panel",
-      "sha256": "f03485008062e663dd14ff68da501b0f4cab1f3e93e4da169eda24a60cd3f293"
-    },
-    {
-      "file": "examples/assets/wetter_mess_icu.webp",
-      "role": "Embedded WETTER framework preview card for the in-XR showcase panel",
-      "sha256": "63ebaf010926241696e0b05fca5f1c84c25f97bac3767acebcbdbdb897e2e204"
+      "file": "print/tablet_200x150mm_370_371_372_preview.png",
+      "role": "Rasterized 200 x 150 mm tablet / e-Ink target preview",
+      "sha256": "79ac8ce7a9ecf20ec2848d79525b3ee02777161498fd6fe4da3a0a5be8539de5"
     }
   ]
 }

@@ -7,6 +7,7 @@ import {
   classifyCursorProximity,
   INDEX_TIP_HOVER_OFFSET_M,
   projectIndexSelectorPos,
+  isFingerExtended,
   TAG_ACTION_PILL_DEFAULTS,
   createTagRestState,
   resetTagRestState,
@@ -276,4 +277,61 @@ test('evaluateTagActionPills enforces resting + bottom-zone/finger proximity (in
     evaluateTagActionPills({ isResting: true, recording: false, hasPose: true, wasOpen: true, minZoneDist: 0.22 }),
     { showRec: false, showMark: false },
   );
+});
+
+test('isFingerExtended accepts straight or gently curved fingers and rejects curled or thumb-pinched fingers', () => {
+  const wrist = [0, 0, 0];
+  const proximal = [0, 0, -0.09];
+
+  // Straight extended middle finger (90 mm long, 180 mm from wrist)
+  assert.equal(
+    isFingerExtended({
+      wrist,
+      proximal,
+      intermediate: [0, 0, -0.135],
+      tip: [0, 0, -0.18],
+      thumbTip: [0.05, -0.02, -0.10],
+    }),
+    true,
+  );
+
+  // Naturally relaxed ~30 deg downward curve while reaching to poke
+  assert.equal(
+    isFingerExtended({
+      wrist,
+      proximal,
+      intermediate: [0, -0.005, -0.135],
+      tip: [0, -0.028, -0.172],
+      thumbTip: [0.05, -0.02, -0.10],
+    }),
+    true,
+  );
+
+  // Curled into palm (e.g. middle finger tucked while poking with index)
+  assert.equal(
+    isFingerExtended({
+      wrist,
+      proximal,
+      intermediate: [0, -0.025, -0.115],
+      tip: [0, -0.035, -0.075],
+      thumbTip: [0.04, -0.01, -0.11],
+    }),
+    false,
+  );
+
+  // Middle+thumb pinch is rejected even if finger is relatively long
+  assert.equal(
+    isFingerExtended({
+      wrist,
+      proximal,
+      intermediate: [0, 0, -0.135],
+      tip: [0, 0, -0.18],
+      thumbTip: [0.01, 0, -0.175],
+    }),
+    false,
+  );
+
+  // Missing required joints fails safely
+  assert.equal(isFingerExtended(null), false);
+  assert.equal(isFingerExtended({ wrist, tip: [0, 0, -0.18] }), false);
 });

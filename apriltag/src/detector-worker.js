@@ -118,11 +118,12 @@ self.onmessage=async({data})=>{
       const priorRois=Array.isArray(data.priorRois)&&data.priorRois.length?data.priorRois:undefined;
       const focusRois=Array.isArray(data.focusRois)&&data.focusRois.length?data.focusRois:null;
       const focusSpeedFirst=Boolean(data.focusSpeedFirst);
+      const focusMinTagEdgePx=Number.isFinite(data.focusMinTagEdgePx)&&data.focusMinTagEdgePx>0?data.focusMinTagEdgePx:null;
       const focusFallbackDecimate=(data.focusFallbackDecimate===4||data.focusFallbackDecimate===3||data.focusFallbackDecimate===2||data.focusFallbackDecimate===1.5||data.focusFallbackDecimate===1)?data.focusFallbackDecimate:coarseDecimate;
       const res=(trackRefIds?.length&&lastRefHintBox)
         ?detector.detectTrackedRoi(gray,data.width,data.height,lastRefHintBox,{requiredIds:trackRefIds,fallbackOpts:{coarseDecimate,priorRois}})
         :(focusRois
-          ?detector.detectFocusRois(gray,data.width,data.height,focusRois,{speedFirst:focusSpeedFirst,requiredIds:Array.isArray(data.focusTagIds)?data.focusTagIds:[],fallbackOpts:{coarseDecimate:focusFallbackDecimate,priorRois}})
+          ?detector.detectFocusRois(gray,data.width,data.height,focusRois,{maxRois:Math.max(focusRois.length,16),speedFirst:focusSpeedFirst,minTagEdgePx:focusMinTagEdgePx,requiredIds:Array.isArray(data.focusTagIds)?data.focusTagIds:[],fallbackOpts:{coarseDecimate:focusFallbackDecimate,priorRois}})
           :detector.detectTwoStage(gray,data.width,data.height,{coarseDecimate,priorRois}));
       markers=res.markers;coarseMs=res.coarseMs;roiMs=res.roiMs;roiCount=res.roiCount;focusHit=Boolean(res.focusHit);
       focusMissedBoxes=Number.isFinite(res.focusMissedBoxes)?res.focusMissedBoxes:0;

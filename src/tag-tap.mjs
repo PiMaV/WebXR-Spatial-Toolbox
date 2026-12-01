@@ -94,6 +94,53 @@ export function projectIndexSelectorPos(tipPos, refProximalPos, offsetM = INDEX_
 }
 
 /**
+ * Check whether a finger (e.g. middle finger for Origin Bar poking) is genuinely
+ * extended rather than curled into the palm or pinched against the thumb.
+ */
+export function isFingerExtended(joints, {
+  minCurlCos = 0.50,
+  minExtendRatio = 1.32,
+  minFingerLengthM = 0.048,
+  pinchSuppressDistM = 0.028,
+} = {}) {
+  if (!joints || !isFiniteVec3(joints.proximal) || !isFiniteVec3(joints.tip)) return false;
+  const { wrist, proximal, intermediate, tip, thumbTip } = joints;
+
+  if (isFiniteVec3(thumbTip)) {
+    const dt = Math.hypot(thumbTip[0] - tip[0], thumbTip[1] - tip[1], thumbTip[2] - tip[2]);
+    if (dt < pinchSuppressDistM) return false;
+  }
+
+  const fingerLen = Math.hypot(tip[0] - proximal[0], tip[1] - proximal[1], tip[2] - proximal[2]);
+  if (fingerLen < minFingerLengthM) return false;
+
+  if (isFiniteVec3(wrist)) {
+    const wristToKnuckle = Math.hypot(proximal[0] - wrist[0], proximal[1] - wrist[1], proximal[2] - wrist[2]);
+    const wristToTip = Math.hypot(tip[0] - wrist[0], tip[1] - wrist[1], tip[2] - wrist[2]);
+    if (wristToKnuckle > 0.02 && wristToTip < wristToKnuckle * minExtendRatio) {
+      return false;
+    }
+  }
+
+  if (isFiniteVec3(intermediate)) {
+    const dx1 = intermediate[0] - proximal[0];
+    const dy1 = intermediate[1] - proximal[1];
+    const dz1 = intermediate[2] - proximal[2];
+    const dx2 = tip[0] - intermediate[0];
+    const dy2 = tip[1] - intermediate[1];
+    const dz2 = tip[2] - intermediate[2];
+    const l1 = Math.hypot(dx1, dy1, dz1);
+    const l2 = Math.hypot(dx2, dy2, dz2);
+    if (l1 > 1e-4 && l2 > 1e-4) {
+      const cos = (dx1 * dx2 + dy1 * dy2 + dz1 * dz2) / (l1 * l2);
+      if (cos < minCurlCos) return false;
+    }
+  }
+
+  return true;
+}
+
+/**
  * Defaults for compact icon-only live-tag action buttons (Record ●/■ & Pin).
  * Buttons stay hidden while moving and until a non-carrying finger approaches a resting tag.
  * Hand-coupled tags allow bimanual activation once held steady within hand-tremor tolerance.
@@ -111,12 +158,12 @@ export const TAG_ACTION_PILL_DEFAULTS = {
   zoneNearM: 0.14,
   pillNearM: 0.12,
   exitNearM: 0.20, // wider exit proximity hysteresis once pills are open
-  belowOffsetM: 0.052,
-  sideHalfSpanM: 0.030,
-  pillSizeM: 0.036,
-  pillHotDistM: 0.034,
-  pillPokeDistM: 0.026,
-  pillReleaseDistM: 0.042,
+  belowOffsetM: 0.058,
+  sideHalfSpanM: 0.034,
+  pillSizeM: 0.024,
+  pillHotDistM: 0.030,
+  pillPokeDistM: 0.022,
+  pillReleaseDistM: 0.038,
   minTableZ: 0.018,
 };
 

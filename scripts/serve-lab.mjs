@@ -37,7 +37,8 @@ function readAppVersion(file){
   try{
     const text=fs.readFileSync(file,'utf8');
     const direct=text.match(/APP_VERSION\s*=\s*'([^']+)'/);
-    if(direct)return direct[1];
+    const build=text.match(/APP_BUILD\s*=\s*'([^']+)'/);
+    if(direct)return build?`${direct[1]} (${build[1]})`:direct[1];
     const lib=text.match(/LIBRARY_VERSION\s*=\s*'([^']+)'/);
     if(lib&&/APP_VERSION\s*=\s*LIBRARY_VERSION/.test(text))return lib[1];
     return '?';

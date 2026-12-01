@@ -8,7 +8,7 @@ import {composeRigid,inverse,matToQuat,product,quatSlerp,rigidVector} from '@pim
 export const HAND_COUPLING_DEFAULTS=Object.freeze({
   attachRadiusM:0.30,
   maxLeverArmM:0.42,
-  maxTagsPerHand:4,
+  maxTagsPerHand:8,
   pinchGripDistM:0.065,
   pinchApertureMaxM:0.045,
   pinchConfirmDeltas:1,
@@ -351,7 +351,10 @@ export function createTagHandCoupler(options={}){
       return {changed:false,event:null,mode:states.get(tagId)?.mode??'free'};
     }
     const st=getOrCreate(tagId);
-    if(confidence<cfg.minOpticalConfidence){
+    if(st.mode!=='coupled'&&confidence<cfg.minOpticalConfidence){
+      return {changed:false,event:null,mode:st.mode,handedness:st.handedness};
+    }
+    if(confidence<=0.05){
       return {changed:false,event:null,mode:st.mode,handedness:st.handedness};
     }
 
@@ -361,17 +364,18 @@ export function createTagHandCoupler(options={}){
     if(st.mode==='coupled'){
       const hSample=handHistory.sampleAt(st.handedness,targetXrTimeMs);
       if(!hSample){
-        if(targetXrTimeMs-st.lastOpticalXrMs>cfg.opticalStaleTimeoutMs){
-          return release(st,'hand-history-missing',lFromTag);
-        }
-        return {changed:false,event:null,mode:'coupled',handedness:st.handedness};
+        // Hand occluded behind a carried sheet/board while camera still sees the tag:
+        // hand over immediately to live optical tracking instead of blinding updates for 520 ms.
+        return release(st,'hand-history-missing',lFromTag);
       }
       if(hSample.frameKind!==st.frameKind){
         return release(st,'hand-frame-changed',lFromTag);
       }
       const predicted=product(hSample.lFromHand,st.handFromTag);
       const err=poseDelta(predicted,lFromTag);
-      const posLimit=cfg.watchdogPosBaseM+cfg.watchdogPosLeverSlope*st.leverArmM;
+      const turnFactor=1-Math.max(0,Math.min(1,confidence));
+      const posLimit=cfg.watchdogPosBaseM+cfg.watchdogPosLeverSlope*st.leverArmM+turnFactor*0.025;
+      const angLimit=cfg.watchdogAngDeg+turnFactor*10;
       const curDist=minAnchorDistance(hSample,tagPos);
       const pullLimit=st.lockGripDistM!=null
         ?Math.min(cfg.attachRadiusM+0.05,st.lockGripDistM+cfg.watchdogPullMarginM)
@@ -385,7 +389,7 @@ export function createTagHandCoupler(options={}){
           optTagMove.posM<=cfg.watchdogStationaryMaxRatio*optPredMove.posM;
       }
 
-      if(tagStationary||handPulledAway||err.posM>posLimit||err.angDeg>cfg.watchdogAngDeg){
+      if(tagStationary||handPulledAway||err.posM>posLimit||err.angDeg>angLimit){
         st.disagreeCount++;
         const pinchOpened=st.gripKind==='pinch'&&hSample.pinchDistM!=null&&st.lockPinchDistM!=null&&
           hSample.pinchDistM>st.lockPinchDistM+cfg.pinchReleaseDeltaM*0.75;
@@ -396,7 +400,7 @@ export function createTagHandCoupler(options={}){
           pinchOpened||
           st.disagreeCount>=2||
           err.posM>posLimit*1.35||
-          err.angDeg>cfg.watchdogAngDeg*1.35
+          err.angDeg>angLimit*1.35
         ){
           const reason=tagStationary?'tag-stationary':(handPulledAway?'hand-pulled-away':'optical-disagreement');
           return release(st,reason,lFromTag);

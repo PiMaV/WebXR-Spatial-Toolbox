@@ -6,7 +6,25 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- Raw path recording. While a tag records, every optical observation is stored (`src/path-recorder.mjs`), with no distance gate, fusion or smoothing. Recording always runs at the maximum rate (`maxHz = 0`, unlimited). Ring buffer of 1 000 000 points per tag.
+- The drawn trail is an averaged, thinned view of that stream: one point per 2 mm (DEV dock slider `TRAIL MM`), joined by a smoothed tube. DEV dock toggle `RAW PTS` shows the raw measurements as faint dots. Trail length per tag is an Advanced-menu setting (3 000–50 000 vertices, default 25 000; was fixed at 1200). DEV dock slider `PICK PTS` sets the spacing of pickable waypoints (default 50 mm).
+- HUD shows measured camera and detection rates (`cam n/det n Hz`) and the raw point count. The diagnostics download includes `rawRecordings` and a `recording` summary.
+- `npm run vendor:check` and `vendor:core -- --ref <tag>`.
+
+- Trails and pick points are derived from the raw recording (`src/path-derive.mjs`). DEV-dock sliders re-derive existing trails. Smoothing is selectable: moving average, Savitzky-Golay, One Euro or off.
+- The DEV dock is a tree that follows the mode (SCAN: hand tracking; MEASURE: trail, smoothing).
+- Spatial subsegment zoom & bird's-eye overview (`0.05×`–`15×`, `src/trail-zoom.mjs`) with two-hand grab handles, live mirrored hover/pins, `RAW PTS` carry-along, and `[1:1 XY]` leveling.
+- Handed quadrant-fan bouquet menu (`src/tag-ring-menu.mjs`) triggered outside the tag's upper corner with sibling/carrying-hand suppression, plus companion red origin rail (`src/trail-orientation.mjs`) with post-recording side-crossover highlights.
+- Headless smoke verification `npm run boot:check` (`/?boot` module load + `/examples/boot-check.html` WASM worker init) and SHA-256 manifest verification in `npm run vendor:check`.
+
 ### Changed
+
+- Vendored `@pimav/webxr-apriltag` 2.0.3: measured camera/submit/detect rates, 30 fps request, `captureProfile: 'max'` (unlimited submit ceiling), updated 1:1 target sheets, and unthrottled multi-tag foreground tracking. The demo uses `'max'` unless the DEV-dock recording rate is above 0.
+- Live multi-tag path recording (`Record All` across 7+ simultaneous tags) uses partial `BufferAttribute` `updateRanges`, incremental break-index packing, deferred post-recording crossover evaluation, and 1-tag-per-frame staggered trail re-derivation to sustain 90 Hz WebXR rendering.
+- Carried multi-tag sheets couple up to 8 tags per hand, stay tracked continuously across `70–95 °/s` room turns, and hand over seamlessly to optical prediction whenever a carrying hand is occluded behind the sheet.
+- "90 FPS" labels now read "90 Hz render". They never described the camera rate.
 
 - The public demo is served at `https://q3.mess.engineering/`. Pages for that host publishes this repository.
 

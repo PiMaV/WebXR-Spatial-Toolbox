@@ -19,7 +19,7 @@ function markerQuadArea(c) {
   return Math.abs(a) * 0.5;
 }
 
-function mergeRoiBoxes(boxes, gapPx = 16, { maxMergedArea = 90000, areaSlackPx2 = 4096 } = {}) {
+function mergeRoiBoxes(boxes, gapPx = 16, { maxMergedArea = 90000, areaSlackPx2 = 4096, maxOverheadRatio = null } = {}) {
   let merged = true;
   while (merged && boxes.length > 1) {
     merged = false;
@@ -37,7 +37,10 @@ function mergeRoiBoxes(boxes, gapPx = 16, { maxMergedArea = 90000, areaSlackPx2 
         const unionArea = (ux1 - ux0) * (uy1 - uy0);
         const areaA = (a[2] - a[0]) * (a[3] - a[1]);
         const areaB = (b[2] - b[0]) * (b[3] - b[1]);
-        if (unionArea > maxMergedArea || unionArea > areaA + areaB + areaSlackPx2) continue;
+        const sumArea = areaA + areaB;
+        const fitsSlack = unionArea <= sumArea + areaSlackPx2;
+        const fitsRatio = Number.isFinite(maxOverheadRatio) && maxOverheadRatio >= 1 && unionArea <= sumArea * maxOverheadRatio;
+        if (unionArea > maxMergedArea || (!fitsSlack && !fitsRatio)) continue;
         a[0] = ux0;
         a[1] = uy0;
         a[2] = ux1;
@@ -83,9 +86,9 @@ function markerCenterXY(m) {
   return Number.isFinite(cx) && Number.isFinite(cy) ? [cx, cy] : null;
 }
 
-function sanitizePriorRois(priorRois, width, height, maxCount = 6) {
+function sanitizePriorRois(priorRois, width, height, maxCount = 6, maxAreaFrac = 0.40) {
   if (!Array.isArray(priorRois) || priorRois.length === 0) return [];
-  const maxArea = 0.40 * width * height;
+  const maxArea = maxAreaFrac * width * height;
   const out = [];
   for (const box of priorRois) {
     if (!Array.isArray(box) || box.length !== 4) continue;
@@ -122,6 +125,9 @@ export function projectPriorRois({
   maxDistM = 1.85,
   defaultHalfPx = 68,
   maxRois = 4,
+  mergeGapPx = 16,
+  maxMergedArea = 90000,
+  maxOverheadRatio = null,
 } = {}) {
   if (
     !Array.isArray(pointsL) || pointsL.length === 0 ||
@@ -168,7 +174,7 @@ export function projectPriorRois({
     boxes.push([x0, y0, x1, y1]);
   }
   if (boxes.length === 0) return [];
-  const merged = mergeRoiBoxes(boxes, 16);
+  const merged = mergeRoiBoxes(boxes, mergeGapPx, { maxMergedArea, maxOverheadRatio });
   if (merged.length > maxRois) merged.length = maxRois;
   return merged;
 }
@@ -489,42 +495,66 @@ export function createAprilTagDetector(wasm, decimate = 1) {
   }
 
   function detectFocusRois(gray, width, height, focusRois, {
-    maxRois = 4,
-    maxTotalAreaFrac = 0.52,
+    maxRois = 16,
+    maxTotalAreaFrac = 0.58,
     coarseAreaThreshold = 52000,
     speedFirst = false,
     speedSmallAreaThreshold = 24000,
+    minTagEdgePx = null,
     allowFullFallback = true,
     fallbackOpts = {},
     requiredIds = [],
   } = {}) {
     validateGrayFrame(gray, width, height);
-    let boxes = sanitizePriorRois(focusRois, width, height, maxRois);
+    const frameArea = width * height;
+    const preCap = Array.isArray(focusRois) ? Math.max(maxRois, focusRois.length) : maxRois;
+    let boxes = sanitizePriorRois(focusRois, width, height, preCap, maxTotalAreaFrac);
     if (boxes.length > 0) {
-      boxes = mergeRoiBoxes(boxes, 16, { maxMergedArea: 240000 });
+      boxes = mergeRoiBoxes(boxes, 32, {
+        maxMergedArea: Math.round(maxTotalAreaFrac * frameArea),
+        maxOverheadRatio: 1.35,
+      });
       if (boxes.length > maxRois) boxes.length = maxRois;
       let totalArea = 0;
       for (const b of boxes) totalArea += (b[2] - b[0]) * (b[3] - b[1]);
-      if (totalArea > 0 && totalArea <= maxTotalAreaFrac * width * height) {
+      if (totalArea > 0 && totalArea <= maxTotalAreaFrac * frameArea) {
         const prevDec = currentDecimate;
         const prevRef = currentRefineEdges;
         const markers = [];
         const boxHit = new Uint8Array(boxes.length);
+        const protectSmallTags = Number.isFinite(minTagEdgePx) && minTagEdgePx > 0 && minTagEdgePx < 24;
+        const smallTagDirectMaxArea = 260000;
 
         let roiMs = 0;
         try {
           const t0 = performance.now();
           if (speedFirst) {
+            const crispSmallTagBoxes = [];
             const tinyBoxes = [];
             const fastBoxes = [];
             for (let bIdx = 0; bIdx < boxes.length; bIdx++) {
               const box = boxes[bIdx];
               const area = (box[2] - box[0]) * (box[3] - box[1]);
-              if (area < speedSmallAreaThreshold) tinyBoxes.push([bIdx, box]);
+              if (protectSmallTags && area <= smallTagDirectMaxArea) crispSmallTagBoxes.push([bIdx, box]);
+              else if (area < speedSmallAreaThreshold) tinyBoxes.push([bIdx, box]);
               else fastBoxes.push([bIdx, box]);
             }
+            const missedCrisp = [];
             const missedFast = [];
             const missedTiny = [];
+
+            if (crispSmallTagBoxes.length > 0) {
+              setOptions({ decimate: 1, refineEdges: 1 });
+              for (const [bIdx, box] of crispSmallTagBoxes) {
+                const roiMarkers = runBoxDetect(gray, width, height, box);
+                if (roiMarkers.length > 0) {
+                  boxHit[bIdx] = 1;
+                  for (const m of roiMarkers) markers.push(m);
+                } else {
+                  missedCrisp.push([bIdx, box]);
+                }
+              }
+            }
 
             if (fastBoxes.length > 0) {
               setOptions({ decimate: 2, refineEdges: 1 });
@@ -548,6 +578,18 @@ export function createAprilTagDetector(wasm, decimate = 1) {
                   for (const m of roiMarkers) markers.push(m);
                 } else {
                   missedTiny.push([bIdx, box]);
+                }
+              }
+            }
+
+            if (missedCrisp.length > 0) {
+              setOptions({ decimate: 1, refineEdges: 0 });
+              for (const [bIdx, box] of missedCrisp) {
+                const expBox = expandRoiBox(box, width, height, 1.35, 560);
+                const roiMarkers = runBoxDetect(gray, width, height, expBox, { softFallback: true });
+                if (roiMarkers.length > 0) {
+                  boxHit[bIdx] = 1;
+                  for (const m of roiMarkers) markers.push(m);
                 }
               }
             }
@@ -577,10 +619,11 @@ export function createAprilTagDetector(wasm, decimate = 1) {
           } else {
             const smallBoxes = [];
             const largeBoxes = [];
+            const effCoarseArea = protectSmallTags ? Math.max(coarseAreaThreshold, smallTagDirectMaxArea) : coarseAreaThreshold;
             for (let bIdx = 0; bIdx < boxes.length; bIdx++) {
               const box = boxes[bIdx];
               const area = (box[2] - box[0]) * (box[3] - box[1]);
-              if (area < coarseAreaThreshold) smallBoxes.push([bIdx, box]);
+              if (area < effCoarseArea) smallBoxes.push([bIdx, box]);
               else largeBoxes.push([bIdx, box]);
             }
 

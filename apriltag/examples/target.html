@@ -270,7 +270,7 @@
     <button class="primary" id="cleanBtn">Clean Fullscreen</button>
     <a id="downloadLink" href="../print/sheet_A4_eb_mess_icu_en_full_pieces_print.pdf" target="_blank" rel="noopener">Print / Download A4 PDF</a>
     <button id="downloadPngBtn" class="hidden" title="Save crisp 300-DPI 200×150 mm B&amp;W PNG for e-Ink readers / tablets">Download e-Ink PNG</button>
-    <a id="questLink" href="./quest.html">Quest Demo</a>
+    <a id="questLink" href="../../index.html" target="_blank" rel="noopener">Quest 3 Live Demo ↗</a>
   </div>
 </div>
 
@@ -304,14 +304,14 @@
         note:'Hold any standard <strong>bank / ID card (85.6 × 54.0 mm)</strong> against the blue dashed box at <code>X 50%, Y 75%</code> (white 50% quiet zone) and fine-tune until 1:1. All 14 AprilTags remain completely uncovered.',
         pdfHref:'../print/sheet_A4_eb_mess_icu_en_full_pieces_print.pdf',
         pdfLabel:'Print / Download A4 PDF',
-        questHref:'../../examples/quest.html',
+        questHref:'../../index.html',
       },
       tablet:{
         wMm:200.0,hMm:150.0,cardX:59,cardY:69.3333,qzScale:1.06,
         note:'<strong>20 × 15 cm Digital Target (iPad / e-Ink · L-angle 370 / 371 / 372 + Demo Pair 300 / 301, Δ 60 mm, 20 mm tags):</strong> Match a bank/ID card to the dashed box for 1:1, lock the L-angle flat on your desk, then pick up the tablet to track <code>300</code> &amp; <code>301</code> in 3D.',
         pdfHref:'../print/tablet_200x150mm_370_371_372.pdf',
         pdfLabel:'Download 20×15 cm PDF',
-        questHref:'../../examples/quest.html?rig=tablet',
+        questHref:'../../index.html',
       },
     };
 
@@ -376,13 +376,10 @@
       // Dedicated SETUP LABEL box on X-arm (physical X=76..114 mm, Y=7.5..25.5 mm, center 95, 16.5 mm).
       tabletSvg.appendChild(el('rect',{x:76,y:124.5,width:38,height:18,rx:1.2,fill:'#ffffff',stroke:'#64748b','stroke-width':0.45,'stroke-dasharray':'2 1.2'}));
       tabletSvg.appendChild(el('text',{x:95,y:134.8,'text-anchor':'middle',fill:'#334155','font-size':3.4,'font-family':'system-ui,sans-serif','font-weight':'600','letter-spacing':'0.3'},'SETUP LABEL'));
-      // Stylized M.E.S.S. eb.mess.icu QR code centered on Y-arm (physical X=7..33 mm, Y=61.85..88.15 mm, center 20, 75 mm; >31 mm quiet zone to tags 370 & 372).
-      var qrImage=el('image',{x:7,y:61.85,width:26,height:26.3,preserveAspectRatio:'xMidYMid meet'});
-      qrImage.setAttribute('href','./assets/qr_eb_mess_icu.png');
-      qrImage.setAttributeNS('http://www.w3.org/1999/xlink','xlink:href','./assets/qr_eb_mess_icu.png');
-      tabletSvg.appendChild(qrImage);
+      // Subtle vertical M.E.S.S. mark on the Y-arm (no rectangle/border so it cannot trigger AprilTag quad detection).
+      tabletSvg.appendChild(el('text',{x:20,y:75,transform:'rotate(-90 20 75)','text-anchor':'middle',fill:'#64748b','font-size':3.2,'font-family':'ui-monospace,monospace','font-weight':'600','letter-spacing':'0.6'},'M.E.S.S. · q3.mess.engineering'));
       // Clean top header outside ISO card quiet zone.
-      tabletSvg.appendChild(el('text',{x:118,y:10.5,'text-anchor':'middle',fill:'#334155','font-size':3.2,'font-family':'system-ui,sans-serif','font-weight':'600'},'M.E.S.S. DIGITAL TARGET · eb.mess.icu · 200 × 150 mm'));
+      tabletSvg.appendChild(el('text',{x:118,y:10.5,'text-anchor':'middle',fill:'#334155','font-size':3.2,'font-family':'system-ui,sans-serif','font-weight':'600'},'M.E.S.S. DIGITAL TARGET · q3.mess.engineering · 200 × 150 mm'));
 
       // Subtle 60.0 mm center-to-center dimension callout between demo tags 300 & 301 (>= 6 mm quiet zone from both tags).
       tabletSvg.appendChild(el('line',{x1:104,y1:92,x2:132,y2:92,stroke:'#64748b','stroke-width':0.45,'stroke-dasharray':'1.6 1.1'}));
@@ -528,19 +525,10 @@
         ctx.fillStyle='#ffffff';ctx.fillRect(0,0,c.width,c.height);
         ctx.drawImage(svgImg,0,0,c.width,c.height);
         URL.revokeObjectURL(url);
-        var finish=function(){
-          var a=document.createElement('a');
-          a.href=c.toDataURL('image/png');
-          a.download='webxr-apriltag-tablet-200x150mm-370-371-372-300dpi.png';
-          a.click();
-        };
-        var qr=new Image();
-        qr.onload=function(){
-          ctx.drawImage(qr,7/200*c.width,61.85/150*c.height,26/200*c.width,26.3/150*c.height);
-          finish();
-        };
-        qr.onerror=finish;
-        qr.src='./assets/qr_eb_mess_icu.png';
+        var a=document.createElement('a');
+        a.href=c.toDataURL('image/png');
+        a.download='webxr-apriltag-tablet-200x150mm-370-371-372-300dpi.png';
+        a.click();
       };
       svgImg.src=url;
     });

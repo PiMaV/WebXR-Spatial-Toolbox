@@ -9,10 +9,12 @@
     "@pimav/webxr-apriltag": "file:./apriltag"
   },
   "scripts": {
-    "test": "node --test --experimental-test-isolation=none tests/*.test.mjs",
+    "test": "node scripts/vendor-check.mjs && node --test --experimental-test-isolation=none tests/*.test.mjs",
     "vendor:core": "node scripts/vendor-core.mjs",
     "serve:lab": "node scripts/serve-lab.mjs --host 0.0.0.0 --port 8765",
-    "serve:new": "node scripts/serve-lab.mjs --without-ref"
+    "serve:new": "node scripts/serve-lab.mjs --without-ref",
+    "vendor:check": "node scripts/vendor-check.mjs",
+    "boot:check": "node scripts/boot-smoke.mjs"
   },
   "engines": {
     "node": ">=22"

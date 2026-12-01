@@ -21,4 +21,8 @@
 
 The toolbox uses WebXR-AprilTag for metric poses and calibration. [Tracking library](https://github.com/PiMaV/WebXR-AprilTag) · [Minimal example](https://pimav.github.io/WebXR-AprilTag/examples/minimal.html) · [Technical papers](https://pimav.github.io/WebXR-AprilTag/paper/_site/overview.html)
 
+Recording runs at the maximum measurement rate by default (`maxHz = 0`; the camera itself delivers about 30 Hz). Every optical observation is stored raw, up to 1 000 000 points per tag; the drawn trail is derived from them: one smoothed vertex every 2 mm, filter and spacing adjustable in the DEV dock. See [docs/controls.md](docs/controls.md).
+
+Tracking comes from a vendored copy of WebXR-AprilTag (`apriltag/`). Update it with `npm run vendor:core -- --ref <tag>`; `npm run vendor:check` reports when the library has moved on.
+
 Philipp Mattern · [M.E.S.S. – Mattern Engineering & Software Solutions](https://mess.engineering) · [Apache-2.0](LICENSE)

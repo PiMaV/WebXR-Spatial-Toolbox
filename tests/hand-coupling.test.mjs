@@ -449,3 +449,56 @@ test('createCoupledTrailBuffer deduplicates tiny steps, commits only up to optic
   assert.equal(buf.discard(),1);
   assert.equal(buf.size(),0);
 });
+
+test('7-tag carried sheet couples all 7 tags, survives low-confidence room turns, and hands over immediately if hand hides behind sheet',()=>{
+  const hh=createHandHistory();
+  const coupler=createTagHandCoupler();
+  const tagIds=[305,306,307,308,309,310,311];
+  const offsets=tagIds.map((_,idx)=>vectorRigid([0,0,0,-0.09+idx*0.03,0.08+(idx%2)*0.04,0.01]));
+
+  // Walk smoothly from t=1000..2200 ms; hand is visible up to t=1900 ms, then occluded behind the sheet after 1900 ms.
+  const handPoseAt=t=>vectorRigid([0,0,0.0006*(t-1000),0.20+0.0005*(t-1000),0.10,0.30]);
+  for(let t=1000;t<=1900;t+=15){
+    hh.push(makeHandAt(handPoseAt(t),t,'left',{pinchGapM:0.018}));
+  }
+
+  for(const t of [1020,1110,1200]){
+    const hMat=hh.sampleAt('left',t).lFromHand;
+    for(let i=0;i<tagIds.length;i++){
+      coupler.observeOptical({tagId:tagIds[i],lFromTag:product(hMat,offsets[i]),targetXrTimeMs:t,confidence:1,handHistory:hh});
+    }
+  }
+  for(const id of tagIds){
+    assert.equal(coupler.isHandCarrying('left',id),true,`tag #${id} on 7-tag sheet must couple`);
+  }
+
+  // Fast head turn (80-90 deg/s -> carriedConfidence drops to ~0.15) across 600 ms (t=1280..1820 ms):
+  // coupled tags must keep refreshing lastOpticalXrMs ('adapted') instead of stalling into optical-timeout!
+  for(const t of [1320,1480,1640,1800]){
+    const hMat=hh.sampleAt('left',t).lFromHand;
+    for(let i=0;i<tagIds.length;i++){
+      const tagPose=product(hMat,offsets[i]);
+      tagPose[12]+=0.018; // transient 18 mm turn-lag offset tolerated by turn-scaled watchdog
+      const res=coupler.observeOptical({tagId:tagIds[i],lFromTag:tagPose,targetXrTimeMs:t,confidence:0.15,handHistory:hh});
+      assert.equal(res.mode,'coupled');
+      assert.equal(res.event,'adapted');
+    }
+  }
+  // At t=1860 (840 ms after initial 1020 lock, well past 520 ms opticalStaleTimeoutMs), still coupled with fresh opticalAgeMs=60!
+  const pred1860=coupler.predict(305,hh,1860);
+  assert.equal(pred1860.coupled,true);
+  assert.equal(pred1860.opticalAgeMs,60);
+
+  // Now at t=2050 ms, hand is occluded behind the sheet (!hSample at 2050 ms), while camera sees fresh tag pose:
+  // observeOptical must release immediately on the first frame with lastOpticalPose = current optical pose (no 520 ms blind stall).
+  const liveTag2050=product(handPoseAt(2050),offsets[0]);
+  const rel=coupler.observeOptical({tagId:305,lFromTag:liveTag2050,targetXrTimeMs:2050,confidence:0.8,handHistory:hh});
+  assert.equal(rel.mode,'free');
+  assert.equal(rel.event,'released');
+  assert.equal(rel.reason,'hand-history-missing');
+  assert.ok(Math.hypot(
+    rel.lastOpticalPose[12]-liveTag2050[12],
+    rel.lastOpticalPose[13]-liveTag2050[13],
+    rel.lastOpticalPose[14]-liveTag2050[14],
+  )<1e-9);
+});

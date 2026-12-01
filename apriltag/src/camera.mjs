@@ -4,11 +4,22 @@ import {calibratedCameraModel,profileCameraConstraints} from './profile.mjs';
 
 
 
+/** Sliding-window event rate (Hz) over `windowMs`; null until two events were seen. */
+export function createRateMeter(windowMs=2000){
+  const t=[];
+  return {
+    tick(now){t.push(now);while(t.length&&now-t[0]>windowMs)t.shift();},
+    hz(now=performance.now()){while(t.length&&now-t[0]>windowMs)t.shift();
+      return t.length<2||t[t.length-1]===t[0]?null:(t.length-1)*1000/(t[t.length-1]-t[0]);},
+    reset(){t.length=0;}
+  };
+}
 /**
  * Create a WebXR reference camera capture adapter using atomic `requestVideoFrameCallback`
  * frames and off-thread AprilTag detection (`VideoFrame` / `ImageBitmap` / main-canvas fallback).
  */
 export function createReferenceCamera({video,geometry,getSettings,getContext,onObservation,onState,onError,workerFactory=null,wasmBaseUrl=null}) {
+  const rvfcMeter=createRateMeter(),submitMeter=createRateMeter(),detectMeter=createRateMeter();
   const canvas=document.createElement('canvas'),ctx=canvas.getContext('2d',{willReadFrequently:true});
   let worker=null,ready=null,readyResolve,readyReject,workerTimer;
   let stream=null,running=false,starting=false,generation=0,serial=0,busy=null;
@@ -16,7 +27,10 @@ export function createReferenceCamera({video,geometry,getSettings,getContext,onO
   let previousEvidence=null,lastEvidenceAt=null,lastRvfcAt=null,startedAt=null,sourceFrames=0,stalled=false,rvfcStalled=false;
   let requestedConstraints=null,resizeModeFallback=false,lastError=null,activeDecimate=1,activeDetectMode=undefined,activeTrackRefKey=undefined;
   const state=()=>({running,starting,generation,presentedCallbacks,
-    sourceFrames,requestedConstraints,resizeModeFallback,lastError,rvfcStalled,decimate:activeDecimate,detectMode:activeDetectMode??'full',
+    sourceFrames,measuredCameraHz:rvfcMeter.hz(),measuredSubmitHz:submitMeter.hz(),measuredDetectHz:detectMeter.hz(),
+    requestedFrameRate:requestedConstraints?.video?.frameRate?.ideal??null,
+    actualTrackFrameRate:stream?.getVideoTracks()[0]?.getSettings()?.frameRate??null,
+    requestedConstraints,resizeModeFallback,lastError,rvfcStalled,decimate:activeDecimate,detectMode:activeDetectMode??'full',
     frameStalled:running&&lastEvidenceAt!=null&&performance.now()-lastEvidenceAt>1500,
     evidenceAgeMs:lastEvidenceAt==null?null:performance.now()-lastEvidenceAt,
     trackState:stream?.getVideoTracks()[0]?.readyState??'none',
@@ -56,7 +70,7 @@ export function createReferenceCamera({video,geometry,getSettings,getContext,onO
         if(!stalled&&performance.now()-lastEvidenceAt>1500) {stalled=true;notify();}
         return;
       }
-      previousEvidence=data.frameEvidence;sourceFrames++;lastEvidenceAt=sample.submittedAtPerformanceMs;
+      previousEvidence=data.frameEvidence;sourceFrames++;detectMeter.tick(performance.now());lastEvidenceAt=sample.submittedAtPerformanceMs;
       if(stalled) {stalled=false;notify();}
       sample.frameEvidence=data.frameEvidence;sample.workerPreprocessMs=data.preprocessMs;
       sample.light=data.light??null; // ~5 Hz lighting metric (null between analyses)
@@ -128,7 +142,7 @@ export function createReferenceCamera({video,geometry,getSettings,getContext,onO
       if(!('decimate' in cfg)) cfg.decimate=activeDecimate;
       worker.postMessage({type:'config',...cfg});
     }
-    lastSubmitted=now;
+    lastSubmitted=now;submitMeter.tick(performance.now());
     lastMediaTime=fromRvfc&&metadata?metadata.mediaTime:video.currentTime;
     if(metadata&&Number.isFinite(metadata.presentedFrames)) lastPresentedFrames=metadata.presentedFrames;
     const [w,h]=[video.videoWidth,video.videoHeight],scale=Math.min(1,settings.maxLongEdge/Math.max(w,h));
@@ -153,6 +167,8 @@ export function createReferenceCamera({video,geometry,getSettings,getContext,onO
       videoFrameMetadata:metadata?{...metadata}:null,presentedCallbacks,
       metadataMediaTimeDeltaS:metadata?video.currentTime-metadata.mediaTime:null,
       capturedInRvfc:fromRvfc,readbackMode:canVideoFrame?'worker-videoframe':(canOffload?'worker-bitmap':'main-canvas'),
+      measuredCameraHz:rvfcMeter.hz(),measuredSubmitHz:submitMeter.hz(),measuredDetectHz:detectMeter.hz(),
+      requestedMaxHz:settings.maxHz,
       sourceSize:[w,h],imageSize:[width,height],settings,
       screenOrientation:{angle:globalThis.screen?.orientation?.angle??null,type:globalThis.screen?.orientation?.type??null},
       captureTimeKnown:Number.isFinite(metadata?.captureTime),frameSynchronizationValidated:false};
@@ -165,11 +181,12 @@ export function createReferenceCamera({video,geometry,getSettings,getContext,onO
     const focusTagIds=Array.isArray(settings.focusTagIds)&&settings.focusTagIds.length?settings.focusTagIds:undefined;
     const unassignedTagEdgeMm=(typeof settings.unassignedTagEdgeMm==='number'||(settings.unassignedTagEdgeMm&&typeof settings.unassignedTagEdgeMm==='object'))?settings.unassignedTagEdgeMm:undefined;
     const focusSpeedFirst=typeof settings.focusSpeedFirst==='boolean'?settings.focusSpeedFirst:undefined;
+    const focusMinTagEdgePx=Number.isFinite(settings.focusMinTagEdgePx)&&settings.focusMinTagEdgePx>0?settings.focusMinTagEdgePx:undefined;
     const focusFallbackDecimate=(settings.focusFallbackDecimate===4||settings.focusFallbackDecimate===3||settings.focusFallbackDecimate===2||settings.focusFallbackDecimate===1.5||settings.focusFallbackDecimate===1)?settings.focusFallbackDecimate:undefined;
     sample.priorRoiCount=priorRois?priorRois.length:0;
     sample.focusRoiCount=focusRois?focusRois.length:0;
-    const extraMsg=(priorRois||focusRois||focusTagIds||unassignedTagEdgeMm!==undefined||focusSpeedFirst!==undefined||focusFallbackDecimate!==undefined)
-      ?{...(priorRois?{priorRois}:null),...(focusRois?{focusRois}:null),...(focusTagIds?{focusTagIds}:null),...(unassignedTagEdgeMm!==undefined?{unassignedTagEdgeMm}:null),...(focusSpeedFirst!==undefined?{focusSpeedFirst}:null),...(focusFallbackDecimate!==undefined?{focusFallbackDecimate}:null)}
+    const extraMsg=(priorRois||focusRois||focusTagIds||unassignedTagEdgeMm!==undefined||focusSpeedFirst!==undefined||focusMinTagEdgePx!==undefined||focusFallbackDecimate!==undefined)
+      ?{...(priorRois?{priorRois}:null),...(focusRois?{focusRois}:null),...(focusTagIds?{focusTagIds}:null),...(unassignedTagEdgeMm!==undefined?{unassignedTagEdgeMm}:null),...(focusSpeedFirst!==undefined?{focusSpeedFirst}:null),...(focusMinTagEdgePx!==undefined?{focusMinTagEdgePx}:null),...(focusFallbackDecimate!==undefined?{focusFallbackDecimate}:null)}
       :null;
     const sendMainCanvas=(mode='main-canvas')=>{
       if(canvas.width!==width||canvas.height!==height) {canvas.width=width;canvas.height=height;}
@@ -208,7 +225,7 @@ export function createReferenceCamera({video,geometry,getSettings,getContext,onO
     if(!video.requestVideoFrameCallback) return;
     videoCallback=video.requestVideoFrameCallback((now,m)=>{
       if(token!==generation||!running) return;
-      presentedCallbacks++;lastRvfcAt=performance.now();
+      presentedCallbacks++;lastRvfcAt=performance.now();rvfcMeter.tick(lastRvfcAt);
       if(rvfcStalled) {rvfcStalled=false;notify();}
       metadata={callbackAtPerformanceMs:now,mediaTime:m.mediaTime,presentedFrames:m.presentedFrames,
         captureTime:m.captureTime??null,presentationTime:m.presentationTime??null,
@@ -234,13 +251,13 @@ export function createReferenceCamera({video,geometry,getSettings,getContext,onO
       if(token!==generation) return false;
       const supported=navigator.mediaDevices.getSupportedConstraints?.()??{};
       requestedConstraints=profile?profileCameraConstraints(profile,devices,supported):
-        {audio:false,video:{facingMode:{ideal:'environment'},width:{ideal:1280},height:{ideal:1080},...(supported.resizeMode?{resizeMode:{exact:'none'}}:{})}};
+        {audio:false,video:{facingMode:{ideal:'environment'},width:{ideal:1280},height:{ideal:1080},frameRate:{ideal:30},...(supported.resizeMode?{resizeMode:{exact:'none'}}:{})}};
       let acquired;
       try {
         acquired=await navigator.mediaDevices.getUserMedia(requestedConstraints);
       } catch(error) {
         if(!profile&&error?.name==='OverconstrainedError'&&requestedConstraints.video?.resizeMode) {
-          const relaxed={audio:false,video:{facingMode:{ideal:'environment'},width:{ideal:1280},height:{ideal:1080}}};
+          const relaxed={audio:false,video:{facingMode:{ideal:'environment'},width:{ideal:1280},height:{ideal:1080},frameRate:{ideal:30}}};
           requestedConstraints=relaxed;resizeModeFallback=true;
           acquired=await navigator.mediaDevices.getUserMedia(relaxed);
         } else throw error;
@@ -255,7 +272,7 @@ export function createReferenceCamera({video,geometry,getSettings,getContext,onO
         stop();onError?.(new Error('Camera stream ended. Please restart the camera.'));
       },{once:true});
       starting=false;running=true;lastMediaTime=-1;lastPresentedFrames=-1;lastSubmitted=-Infinity;metadata=null;presentedCallbacks=0;
-      previousEvidence=null;startedAt=performance.now();lastEvidenceAt=startedAt;lastRvfcAt=null;sourceFrames=0;stalled=false;rvfcStalled=false;
+      previousEvidence=null;startedAt=performance.now();lastEvidenceAt=startedAt;lastRvfcAt=null;sourceFrames=0;stalled=false;rvfcStalled=false;rvfcMeter.reset();submitMeter.reset();detectMeter.reset();
       watch(token);notify();return true;
     } catch(error) {
       if(token===generation) {

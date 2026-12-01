@@ -12,6 +12,37 @@ const _mat4 = new THREE.Matrix4();
 const _tmpColor = new THREE.Color();
 
 /**
+ * Mark a contiguous element sub-range [start, start + count) dirty on a Three.js
+ * BufferAttribute, merging in-place with any pending range so repeated updates
+ * before the next WebGL upload stay O(1) with zero extra allocations and upload
+ * only the modified slice instead of the entire pre-allocated buffer.
+ */
+export function markAttributeRange(attr, start, count) {
+  if (!attr || !(count > 0)) return;
+  const len = attr.array ? attr.array.length : 0;
+  const s = Math.max(0, start | 0);
+  const end = Math.min(len, s + (count | 0));
+  if (end <= s) return;
+  const ranges = attr.updateRanges;
+  if (ranges && ranges.length > 0) {
+    let minStart = s;
+    let maxEnd = end;
+    for (let i = 0; i < ranges.length; i++) {
+      const r = ranges[i];
+      if (r.start < minStart) minStart = r.start;
+      const rEnd = r.start + r.count;
+      if (rEnd > maxEnd) maxEnd = rEnd;
+    }
+    ranges[0].start = minStart;
+    ranges[0].count = maxEnd - minStart;
+    ranges.length = 1;
+  } else if (typeof attr.addUpdateRange === 'function') {
+    attr.addUpdateRange(s, end - s);
+  }
+  attr.needsUpdate = true;
+}
+
+/**
  * Manage a fixed-capacity THREE.InstancedMesh with O(1) slot allocation,
  * per-instance color pre-initialized at construction, and tight dirty-only packing.
  */
@@ -240,10 +271,12 @@ export function createInstancedPool(geometry, material, capacity, { renderOrder 
       count++;
     }
     mesh.count = count;
-    mesh.instanceMatrix.needsUpdate = true;
-    if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
-    if (alertAttr) alertAttr.needsUpdate = true;
-    if (fadeAttr) fadeAttr.needsUpdate = true;
+    if (count > 0) {
+      markAttributeRange(mesh.instanceMatrix, 0, count * 16);
+      if (mesh.instanceColor) markAttributeRange(mesh.instanceColor, 0, count * 3);
+      if (alertAttr) markAttributeRange(alertAttr, 0, count);
+      if (fadeAttr) markAttributeRange(fadeAttr, 0, count);
+    }
     lastCount = count;
     lastAlertCount = alertCnt;
     dirty = false;
@@ -414,7 +447,7 @@ export function createAxesBatch(maxAxes, { renderOrder = 0 } = {}) {
       count++;
     }
     geometry.setDrawRange(0, count * 6);
-    posAttr.needsUpdate = true;
+    if (count > 0) markAttributeRange(posAttr, 0, count * floatsPerAxis);
     lastCount = count;
     dirty = false;
     return count;
@@ -539,9 +572,15 @@ export function createPathTubeMesh(maxPoints, material, {
   mesh.renderOrder = renderOrder;
   if (name) mesh.name = name;
 
+  const indicesPerSeg = segSides * 6;
+  const segCounts = new Int32Array(cap);
   let activePoints = 0;
   let activeSegCount = 0;
-  let contiguousUpTo = cap - 1;
+  // Number of leading segment slots in `indices` guaranteed to hold 1:1 unbroken segment `s`.
+  let contiguousSegments = cap - 1;
+  // Number of leading points `p` for which `segCounts[p]` matches packed chronological `indices`.
+  let packedValidCount = 1;
+  let indexSorted = false;
 
   function syncFromPositions(linePositions, count, {
     radii = null,
@@ -752,15 +791,6 @@ export function createPathTubeMesh(maxPoints, material, {
       return writeOff;
     }
 
-    let anyBreak = false;
-    if (breakFlags) {
-      for (let i = 1; i < n; i++) {
-        if (breakFlags[i]) {
-          anyBreak = true;
-          break;
-        }
-      }
-    }
     if (sortByFade && fadeAttr && fades) {
       let writeOff = 0;
       let segCount = 0;
@@ -775,28 +805,49 @@ export function createPathTubeMesh(maxPoints, material, {
         }
       }
       activeSegCount = segCount;
-      contiguousUpTo = 0;
-      indexAttr.needsUpdate = true;
-    } else if (anyBreak || contiguousUpTo < n - 1) {
-      let writeOff = 0;
-      let segCount = 0;
-      for (let i = 0; i < n - 1; i++) {
-        if (breakFlags && breakFlags[i + 1]) continue;
-        writeOff = appendSegmentIndices(i, writeOff);
-        segCount++;
+      contiguousSegments = 0;
+      packedValidCount = 0;
+      indexSorted = true;
+      if (activeSegCount > 0) {
+        markAttributeRange(indexAttr, 0, activeSegCount * indicesPerSeg);
       }
-      activeSegCount = segCount;
-      contiguousUpTo = anyBreak ? 0 : (n - 1);
-      indexAttr.needsUpdate = true;
     } else {
-      activeSegCount = n - 1;
+      const pStart = indexSorted ? 1 : Math.max(1, Math.min(start, packedValidCount));
+      indexSorted = false;
+      let dirtySegStart = -1;
+      let dirtySegEnd = -1;
+      for (let p = pStart; p < n; p++) {
+        const writeSeg = segCounts[p - 1];
+        if (breakFlags && breakFlags[p]) {
+          segCounts[p] = writeSeg;
+          continue;
+        }
+        const segIdx = p - 1;
+        if (!(writeSeg === segIdx && writeSeg < contiguousSegments)) {
+          appendSegmentIndices(segIdx, writeSeg * indicesPerSeg);
+          if (dirtySegStart < 0) dirtySegStart = writeSeg;
+          dirtySegEnd = writeSeg + 1;
+          if (writeSeg === segIdx && writeSeg === contiguousSegments) {
+            contiguousSegments = writeSeg + 1;
+          } else if (writeSeg < contiguousSegments) {
+            contiguousSegments = writeSeg;
+          }
+        }
+        segCounts[p] = writeSeg + 1;
+      }
+      activeSegCount = segCounts[n - 1];
+      packedValidCount = n;
+      if (dirtySegStart >= 0 && dirtySegEnd > dirtySegStart) {
+        markAttributeRange(indexAttr, dirtySegStart * indicesPerSeg, (dirtySegEnd - dirtySegStart) * indicesPerSeg);
+      }
     }
 
-    geometry.setDrawRange(0, activeSegCount * segSides * 6);
-    posAttr.needsUpdate = true;
-    if (colAttr && sampleColors) colAttr.needsUpdate = true;
-    if (dashAttr) dashAttr.needsUpdate = true;
-    if (fadeAttr) fadeAttr.needsUpdate = true;
+    const ringCount = n - start;
+    geometry.setDrawRange(0, activeSegCount * indicesPerSeg);
+    markAttributeRange(posAttr, start * segSides * 3, ringCount * segSides * 3);
+    if (colAttr && sampleColors) markAttributeRange(colAttr, start * segSides * 3, ringCount * segSides * 3);
+    if (dashAttr) markAttributeRange(dashAttr, start * segSides * 2, ringCount * segSides * 2);
+    if (fadeAttr) markAttributeRange(fadeAttr, start * segSides, ringCount * segSides);
     return activeSegCount;
   }
 
@@ -821,7 +872,7 @@ export function createPathTubeMesh(maxPoints, material, {
         colors[vOff + 2] = cb;
       }
     }
-    colAttr.needsUpdate = true;
+    markAttributeRange(colAttr, start * segSides * 3, (n - start) * segSides * 3);
     return n;
   }
 
@@ -837,13 +888,14 @@ export function createPathTubeMesh(maxPoints, material, {
         dashData[dBase + s * 2 + 1] = outFlag;
       }
     }
-    dashAttr.needsUpdate = true;
+    markAttributeRange(dashAttr, start * segSides * 2, (n - start) * segSides * 2);
     return n;
   }
 
   function clear() {
     activePoints = 0;
     activeSegCount = 0;
+    packedValidCount = indexSorted ? 0 : 1;
     geometry.setDrawRange(0, 0);
   }
 
@@ -1050,10 +1102,12 @@ export function createPathRibbonMesh(maxPoints, material, {
       colors[rOff + 2] = cb + (1 - cb) * tint;
     }
 
+    const elemStart = start * 6;
+    const elemCount = (n - start) * 6;
     geometry.setDrawRange(0, (n - 1) * 6);
     edgeGeometry.setDrawRange(0, (n - 1) * 4);
-    posAttr.needsUpdate = true;
-    colAttr.needsUpdate = true;
+    markAttributeRange(posAttr, elemStart, elemCount);
+    markAttributeRange(colAttr, elemStart, elemCount);
     return n - 1;
   }
 
