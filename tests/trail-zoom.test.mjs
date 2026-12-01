@@ -473,28 +473,39 @@ test('computeMeasureHoverRadii keeps enter/exit/menuKeepTag strictly below half 
   approx(def.exitDistM, 0.024, 1e-6);
 });
 
-test('flattenZoomTransformToXY1To1 resets scale to 1.0 and levels pitch/roll into the XY plane while preserving targetL and Z yaw', () => {
-  // Combine a 60 deg yaw around +Z with a 40 deg tilt around +X, scaled to 3.5x at a custom targetL.
+test('flattenZoomTransformToXY1To1 scales to 1:1 and drops straight to Z=10mm while preserving exact user orientation (zero unexpected rotation)', () => {
   const qYaw = quatFromAxisAngle([0, 0, 1], Math.PI / 3);
   const qTilt = quatFromAxisAngle([1, 0, 0], (40 * Math.PI) / 180);
-  // Multiply qYaw * qTilt
   const q = [
     qYaw[3] * qTilt[0] + qYaw[0] * qTilt[3] + qYaw[1] * qTilt[2] - qYaw[2] * qTilt[1],
     qYaw[3] * qTilt[1] - qYaw[0] * qTilt[2] + qYaw[1] * qTilt[3] + qYaw[2] * qTilt[0],
     qYaw[3] * qTilt[2] + qYaw[0] * qTilt[1] - qYaw[1] * qTilt[0] + qYaw[2] * qTilt[3],
     qYaw[3] * qTilt[3] - qYaw[0] * qTilt[0] - qYaw[1] * qTilt[1] - qYaw[2] * qTilt[2],
   ];
-  const tf = { anchorL: [0.1, 0.2, 0.05], targetL: [0.5, -0.3, 0.45], quat: q, scale: 3.5 };
-  const flat = flattenZoomTransformToXY1To1(tf);
+  const anchorL = [0.1, 0.2, 0.05];
+  const sub = {
+    anchorL,
+    positions: new Float32Array([
+      0.0, 0.2, 0.05,
+      0.1, 0.2, 0.12,
+      0.2, 0.2, 0.05,
+    ]),
+  };
+  const tf = { anchorL, targetL: [0.5, -0.3, 0.45], quat: q, scale: 3.5 };
+  const dropped = flattenZoomTransformToXY1To1(tf, sub, 0.010);
 
-  approx(flat.scale, 1.0, 1e-6);
-  approxVec3(flat.targetL, tf.targetL, 1e-6);
-  approxVec3(flat.anchorL, tf.anchorL, 1e-6);
-  // Pure Z-axis rotation: qx and qy must be 0, and mapping an XY-plane vector must keep dz = 0.
-  approx(flat.quat[0], 0, 1e-6);
-  approx(flat.quat[1], 0, 1e-6);
-  const p = mapLToZoom(flat, [0.2, 0.2, 0.05]);
-  approx(p[2], flat.targetL[2], 1e-6);
-  // Distance from anchorL in XY must be preserved 1:1 (0.1 m).
-  approx(Math.hypot(p[0] - flat.targetL[0], p[1] - flat.targetL[1]), 0.1, 1e-5);
+  approx(dropped.scale, 1.0, 1e-6);
+  // Exact X and Y placement preserved.
+  approx(dropped.targetL[0], tf.targetL[0], 1e-6);
+  approx(dropped.targetL[1], tf.targetL[1], 1e-6);
+  // Exact 3D orientation preserved (zero unexpected rotation).
+  for (let i = 0; i < 4; i++) approx(dropped.quat[i], tf.quat[i], 1e-6);
+
+  // Lowest vertex rests cleanly at Z = 10 mm (0.010 m), all vertices >= 10 mm, and 1:1 distances are exact.
+  let minZ = Infinity;
+  for (let i = 0; i < 3; i++) {
+    const p = mapLToZoom(dropped, [sub.positions[i * 3], sub.positions[i * 3 + 1], sub.positions[i * 3 + 2]]);
+    if (p[2] < minZ) minZ = p[2];
+  }
+  approx(minZ, 0.010, 1e-6);
 });

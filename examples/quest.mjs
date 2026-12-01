@@ -1872,14 +1872,14 @@ function drawTagMatrixFace(slot,cacheKey,idText,accentCss,{
     ctx.lineWidth=alarmBell?7:4;
     ctx.strokeRect(4,4,120,120);
 
-    // Bottom-Left corner: fixed yellow Origin dot so every AprilTag's orientation is immediately readable.
+    // Bottom-Left corner: fixed RED Origin dot so every AprilTag's orientation is immediately readable.
     if(showOriginDot){
-      ctx.fillStyle='#fde047';
+      ctx.fillStyle='#ff3b30';
       ctx.beginPath();
-      ctx.arc(18,110,7,0,Math.PI*2);
+      ctx.arc(17,111,8.5,0,Math.PI*2);
       ctx.fill();
-      ctx.strokeStyle='rgba(6,11,20,0.9)';
-      ctx.lineWidth=2;
+      ctx.strokeStyle='rgba(255,255,255,0.88)';
+      ctx.lineWidth=2.2;
       ctx.stroke();
     }
 
@@ -4071,7 +4071,7 @@ function drawTrailZoomBadge(scale,oneToOneProgress,oneToOneHot,exitProgress,exit
   ctx.fillText('1:1',b1x+b1w/2,b1y+44);
   ctx.fillStyle='#94a3b8';
   ctx.font='600 18px system-ui,sans-serif';
-  ctx.fillText(oneToOneProgress>0?'HOLD…':'XY FLAT',b1x+b1w/2,b1y+84);
+  ctx.fillText(oneToOneProgress>0?'HOLD…':'Z=10mm',b1x+b1w/2,b1y+84);
 
   // Right button: [× EXIT] — animate back to original trail and close zoom mode
   const b2x=468,b2y=22,b2w=152,b2h=108;
@@ -4290,10 +4290,10 @@ function updateTrailZoomBadgeAndExit(probes,viewerUpL,viewerRightL,now){
     if(oneToOneProg>=1){
       trailZoomState.oneToOneHoldSinceMs=null;
       trailZoomState.oneToOneCooldownUntil=now+600;
-      const flatTf=flattenZoomTransformToXY1To1(tf);
+      const flatTf=flattenZoomTransformToXY1To1(tf,sub,0.010);
       applyTrailZoomTransform(flatTf,{refreshPins:true});
       playModeTick('pin');
-      showHudToast('📐 1:1 · XY-EBENE','#38bdf8',1400);
+      showHudToast('📐 1:1 · TISCH (Z = 10 mm)','#38bdf8',1400);
       trailZoomState.lastBadgeKey='';
       drawTrailZoomBadge(flatTf.scale,0,true,0,false);
       return true;
@@ -6298,9 +6298,11 @@ function updateWaypointInspector(frameInputs,world,pose,now){
   // Keep pinned pills 100% world-locked in L-frame (no per-frame view-dependent jostling on head motion).
   // Only animate the initial 300 ms pop-in scale and keep the [×] close orb aligned to the billboarded sprite's right edge.
   if(pinnedPoints.size>0){
+    const zActiveNow=trailZoomActive();
     const rLen=Math.hypot(rightL[0],rightL[1],rightL[2])||1;
     const sRx=rightL[0]/rLen,sRy=rightL[1]/rLen,sRz=rightL[2]/rLen;
     for(const pin of pinnedPoints.values()){
+      if(zActiveNow&&!isWpInActiveZoom(pin.wp))continue;
       if(!pin.settled){
         const age=now-pin.pinnedAtMs;
         if(age<300){
@@ -6488,16 +6490,19 @@ function updateWaypointInspector(frameInputs,world,pose,now){
     }
     return bestWp;
   };
-  const prevGrabActive=measurePinchCtrl.getState().grabMode==='two-hand';
+  const prevCtrlSt=measurePinchCtrl.getState();
+  const prevGrabActive=prevCtrlSt.grabMode==='two-hand';
+  const prevGripCount=(prevCtrlSt.leftGripReady?1:0)+(prevCtrlSt.rightGripReady?1:0);
   const buildPinchHandInput=(side)=>{
     const inp=frameInputs.hands?.[side]||null;
     if(!inp||!inp.hand||!invWorld)return null;
+    // Inside zoom mode, only an actually open wrist menu blocks pinching — never suppress the left hand
+    // just because its palm faces slightly toward the viewer while reaching for a 3D grab handle.
     const eligible=isPinchHandEligible({
       kind:'hand',
       handedness:side,
-      // Never abort an active 2-hand grab when tilting/rolling hands forward turns the palm toward the viewer.
       pinHoldHand:prevGrabActive?side:null,
-      leftPalmFacingViewer,
+      leftPalmFacingViewer:zoomOn?false:leftPalmFacingViewer,
       leftMenuOpen:leftMenuOpenNow,
     });
     const jt=inp.getJoint('thumb-tip');
@@ -6645,24 +6650,58 @@ function updateWaypointInspector(frameInputs,world,pose,now){
   const activelyGrabbingZoom=pinchCtrlState.grabMode!=='none';
   const confirmingTwoHand=Boolean(pinchCtrlState.twoHandConfirming);
   const confirmProg=pinchCtrlState.twoHandConfirmProgress||0;
+  const curGripCount=(pinchCtrlState.leftGripReady?1:0)+(pinchCtrlState.rightGripReady?1:0);
 
-  // Keep the two visible 3D Grab Handles billboarded and dynamically colored:
-  // Cyan = ready to pinch, Amber = hand touching / confirming, Bright Green = locked in 2-hand move/scale.
+  // Tactile audio confirmation clicks: soft click when Handle 1 locks, crisp click when both lock into 2-hand grab.
+  if(zoomOn){
+    if(!prevGrabActive&&activelyGrabbingZoom){
+      playModeTick('scan');
+    }else if(curGripCount>prevGripCount&&!activelyGrabbingZoom){
+      playModeTick('pin');
+    }
+  }
+
+  // Clear 4-stage visual feedback directly on each 3D Grab Handle:
+  // 1. Idle: calm Cyan (0x38bdf8, 1.0x)
+  // 2. Open hand in reach (hover): bright Ice-Blue/White (0x7dd3fc, 1.12x) -> "ready to pinch!"
+  // 3. Pinched & locked on this handle (waiting for 2nd hand): solid Gold (0xfacc15, 1.32x) -> "got it!"
+  // 4. Both handles locked (2-hand move/tilt/scale): vivid Green (0x4ade80, 1.34x)
   if(zoomOn&&trailZoomState.handleAL&&trailZoomState.handleBL){
     if(viewerPosL){
       zoomHandleGroupA.lookAt(viewerPosL[0],viewerPosL[1],viewerPosL[2]);
       zoomHandleGroupB.lookAt(viewerPosL[0],viewerPosL[1],viewerPosL[2]);
     }
-    const hotA=Boolean(handInputLeft?.nearHandleIdx===0||handInputRight?.nearHandleIdx===0);
-    const hotB=Boolean(handInputLeft?.nearHandleIdx===1||handInputRight?.nearHandleIdx===1);
-    const colA=activelyGrabbingZoom?0x4ade80:(confirmingTwoHand||hotA?0xfacc15:0x38bdf8);
-    const colB=activelyGrabbingZoom?0x4ade80:(confirmingTwoHand||hotB?0xfacc15:0x38bdf8);
-    zoomHandleCoreMatA.color.setHex(colA);zoomHandleRingMatA.color.setHex(activelyGrabbingZoom?0xbbf7d0:0xe0f2fe);
-    zoomHandleCoreMatB.color.setHex(colB);zoomHandleRingMatB.color.setHex(activelyGrabbingZoom?0xbbf7d0:0xe0f2fe);
-    const sA=activelyGrabbingZoom?1.22:(hotA?1.14:1.0);
-    const sB=activelyGrabbingZoom?1.22:(hotB?1.14:1.0);
-    zoomHandleGroupA.scale.setScalar(sA);
-    zoomHandleGroupB.scale.setScalar(sB);
+    const hoverA=Boolean(handInputLeft?.nearHandleIdx===0||handInputRight?.nearHandleIdx===0);
+    const hoverB=Boolean(handInputLeft?.nearHandleIdx===1||handInputRight?.nearHandleIdx===1);
+    const grippedA=Boolean(
+      (pinchCtrlState.leftGripReady&&handInputLeft?.nearHandleIdx===0)||
+      (pinchCtrlState.rightGripReady&&handInputRight?.nearHandleIdx===0)
+    );
+    const grippedB=Boolean(
+      (pinchCtrlState.leftGripReady&&handInputLeft?.nearHandleIdx===1)||
+      (pinchCtrlState.rightGripReady&&handInputRight?.nearHandleIdx===1)
+    );
+    const styleHandle=(coreMat,ringMat,group,gripped,hover)=>{
+      if(activelyGrabbingZoom){
+        coreMat.color.setHex(0x4ade80);coreMat.opacity=0.98;
+        ringMat.color.setHex(0xbbf7d0);
+        group.scale.setScalar(1.34);
+      }else if(gripped||confirmingTwoHand){
+        coreMat.color.setHex(0xfacc15);coreMat.opacity=0.98;
+        ringMat.color.setHex(0xfef08a);
+        group.scale.setScalar(1.32);
+      }else if(hover){
+        coreMat.color.setHex(0x7dd3fc);coreMat.opacity=0.88;
+        ringMat.color.setHex(0xffffff);
+        group.scale.setScalar(1.12);
+      }else{
+        coreMat.color.setHex(0x38bdf8);coreMat.opacity=0.65;
+        ringMat.color.setHex(0xe0f2fe);
+        group.scale.setScalar(1.0);
+      }
+    };
+    styleHandle(zoomHandleCoreMatA,zoomHandleRingMatA,zoomHandleGroupA,grippedA,hoverA);
+    styleHandle(zoomHandleCoreMatB,zoomHandleRingMatB,zoomHandleGroupB,grippedB,hoverB);
   }
 
   // Visual pinch-grip confirmation rings at left/right fingertips:
@@ -6689,6 +6728,7 @@ function updateWaypointInspector(frameInputs,world,pose,now){
 
   hoveredClosePinKey=(nearCloseDist<0.028&&nearCloseDist<bestDistForCloseProbe)?nearCloseKey:null;
   for(const pin of pinnedPoints.values()){
+    if(zoomOn&&!isWpInActiveZoom(pin.wp))continue;
     const hot=pin.key===hoveredClosePinKey;
     if(hot!==pin.closeHot){
       pin.closeHot=hot;
@@ -9838,7 +9878,7 @@ function updateLiveTagTouch(frameInputs,world,pose,now){
       sideSign:tagSideSign,
     });
 
-    if(rest.isResting&&triggerDotCount<MAX_TAG_TRIGGER_DOTS){
+    if(triggerDotCount<MAX_TAG_TRIGGER_DOTS){
       const glow=isOpenOnThis
         ?1.0
         :computeTagTriggerGlow(trigger,probes,{suppressedHands,carryingHand:effectiveCarry});
@@ -9869,7 +9909,7 @@ function updateLiveTagTouch(frameInputs,world,pose,now){
 
     candidates.push({
       tagId:entry.tagId,
-      isResting:rest.isResting,
+      isResting:true,
       edgeMm:entry.edgeMm,
       matrix:entry.displayMatrix,
       carryingHand:directCarry,

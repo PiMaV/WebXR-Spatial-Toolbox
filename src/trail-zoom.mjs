@@ -7,18 +7,18 @@ export const TRAIL_ZOOM_DEFAULTS = Object.freeze({
   maxScale: 15.0,
   maxAutoFitSpanM: 0.48,
   minGrabSpanM: 0.060,
-  handleGrabRadiusM: 0.062,
+  handleGrabRadiusM: 0.072,
   minHandleSeparationM: 0.14,
   dampCutoffHz: 18,
   enableWristRoll: true,
-  pinchEnterM: 0.026,
-  pinchExitM: 0.052,
+  pinchEnterM: 0.036,
+  pinchExitM: 0.056,
   grabDropoutGraceMs: 140,
   pinHoldMs: 320,
   pinHoldMaxMoveM: 0.048,
   hoverLatchMs: 140,
   twoHandConfirmMs: 260,
-  regrabConfirmMs: 140,
+  regrabConfirmMs: 90,
   twoHandHoldMaxDriftM: 0.045,
   targetDisplayWaypointSpacingM: 0.036,
   maxZoomWaypoints: 120,
@@ -218,19 +218,33 @@ export function cloneZoomTransform(tf) {
 }
 
 /**
- * Snap an active zoom transform to 1:1 scale (scale = 1.0) leveled in the current XY plane:
- * keeps targetL (where the user placed the segment) and preserves the current Z-axis yaw rotation
- * while removing any pitch/roll tilt out of the XY plane.
+ * Snap an active zoom transform to true 1:1 scale (scale = 1.0) and drop it straight down onto
+ * the table plane (Z = tableClearanceM, default 10 mm) while preserving the exact X/Y placement
+ * and the exact 3D orientation (quat) the user set with their hands — ZERO unexpected rotation!
+ * When sub.positions is provided, the lowest rotated vertex rests cleanly at Z = tableClearanceM.
  */
-export function flattenZoomTransformToXY1To1(tf) {
-  const q = tf?.quat || [0, 0, 0, 1];
-  // Swing-twist decomposition around +Z (L-frame normal to the XY plane): twist = normalize([0, 0, qz, qw]).
-  const zLen = Math.hypot(q[2], q[3]);
-  const flatQuat = zLen > EPS ? [0, 0, q[2] / zLen, q[3] / zLen] : [0, 0, 0, 1];
+export function flattenZoomTransformToXY1To1(tf, sub = null, tableClearanceM = 0.010) {
+  const quat = (tf?.quat || [0, 0, 0, 1]).slice();
+  const anchorL = tf.anchorL.slice();
+  let minRotZ = 0;
+  if (sub && sub.positions && sub.positions.length >= 3) {
+    minRotZ = Infinity;
+    const count = Math.floor(sub.positions.length / 3);
+    for (let i = 0; i < count; i++) {
+      const rel = [
+        sub.positions[i * 3] - anchorL[0],
+        sub.positions[i * 3 + 1] - anchorL[1],
+        sub.positions[i * 3 + 2] - anchorL[2],
+      ];
+      const rz = rotateVecByQuat(quat, rel)[2];
+      if (rz < minRotZ) minRotZ = rz;
+    }
+    if (!Number.isFinite(minRotZ)) minRotZ = 0;
+  }
   return {
-    anchorL: tf.anchorL.slice(),
-    targetL: tf.targetL.slice(),
-    quat: flatQuat,
+    anchorL,
+    targetL: [tf.targetL[0], tf.targetL[1], tableClearanceM - minRotZ],
+    quat,
     scale: 1.0,
   };
 }

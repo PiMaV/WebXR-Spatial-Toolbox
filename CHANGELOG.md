@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-01
+
 ### Added
 
 - Raw path recording. While a tag records, every optical observation is stored (`src/path-recorder.mjs`), with no distance gate, fusion or smoothing. Recording always runs at the maximum rate (`maxHz = 0`, unlimited). Ring buffer of 1 000 000 points per tag.
@@ -15,7 +17,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - Trails and pick points are derived from the raw recording (`src/path-derive.mjs`). DEV-dock sliders re-derive existing trails. Smoothing is selectable: moving average, Savitzky-Golay, One Euro or off.
 - The DEV dock is a tree that follows the mode (SCAN: hand tracking; MEASURE: trail, smoothing).
-- Spatial subsegment zoom & bird's-eye overview (`0.05×`–`15×`, `src/trail-zoom.mjs`) with two-hand grab handles, live mirrored hover/pins, `RAW PTS` carry-along, and `[1:1 XY]` leveling.
+- Spatial subsegment zoom & bird's-eye overview (`0.05×`–`15×`, `src/trail-zoom.mjs`) with explicit `[🔍 ZOOM]` launch from 2 pinned points, visible 3D two-hand grab handles with 4-stage visual/audio feedback, damped 6DOF + forward-tilt manipulation, live mirrored hover/pins with gossamer tethers, full `RAW PTS` carry-along, `[1:1 / Z=10mm]` table drop preserving user orientation, and `[× EXIT]` return animation.
 - Handed quadrant-fan bouquet menu (`src/tag-ring-menu.mjs`) triggered outside the tag's upper corner with sibling/carrying-hand suppression, plus companion red origin rail (`src/trail-orientation.mjs`) with post-recording side-crossover highlights.
 - Headless smoke verification `npm run boot:check` (`/?boot` module load + `/examples/boot-check.html` WASM worker init) and SHA-256 manifest verification in `npm run vendor:check`.
 
