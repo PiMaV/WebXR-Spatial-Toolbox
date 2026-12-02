@@ -6,6 +6,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-02
+
+### Added
+
+- Click-to-load Quest 3 YouTube demo embed (`youtube-nocookie.com`) on the non-AR desktop/mobile landing view (`body.no-ar`) in `index.html`, plus a compact demo video link in `.angle-note` for Quest 3 browsers.
+- Demo video preview and link in `README.md`.
+
 ## [0.3.0] - 2026-12-01
 
 ### Added

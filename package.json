@@ -1,6 +1,6 @@
 {
   "name": "@pimav/webxr-spatial-toolbox",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Quest 3 spatial toolbox: calibration HUD, hand interaction, trails, perimeter, and the animated forcefield. Tracking comes from @pimav/webxr-apriltag.",
   "type": "module",
   "private": true,

@@ -482,6 +482,85 @@
       z-index: -1;
       pointer-events: none;
     }
+
+    .yt-demo {
+      display: none;
+      margin: 14px 0 16px;
+    }
+    body.no-ar .yt-demo { display: block; }
+    .yt-stage {
+      position: relative;
+      width: 100%;
+      aspect-ratio: 16 / 9;
+      border-radius: 12px;
+      overflow: hidden;
+      border: 1px solid var(--line-strong);
+      background: #000;
+    }
+    .yt-poster {
+      position: relative;
+      display: block;
+      width: 100%;
+      height: 100%;
+      padding: 0;
+      border: 0;
+      background: transparent;
+      cursor: pointer;
+    }
+    .yt-poster img {
+      display: block;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+    }
+    .yt-poster::after {
+      content: "";
+      position: absolute;
+      inset: 0;
+      background: linear-gradient(180deg, rgba(5, 7, 10, 0.08) 40%, rgba(5, 7, 10, 0.72) 100%);
+    }
+    .yt-play-pill {
+      position: absolute;
+      left: 50%;
+      top: 50%;
+      transform: translate(-50%, -50%);
+      z-index: 2;
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      padding: 12px 20px;
+      border-radius: 999px;
+      border: 1px solid var(--dampf);
+      background: rgba(5, 7, 10, 0.86);
+      color: var(--text);
+      font-family: Orbitron, sans-serif;
+      font-size: 0.86rem;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      box-shadow: 0 0 24px rgba(0, 255, 242, 0.25);
+      transition: transform 0.16s ease, background 0.16s ease;
+    }
+    .yt-poster:hover .yt-play-pill {
+      transform: translate(-50%, -50%) scale(1.04);
+      background: rgba(0, 255, 242, 0.18);
+      color: var(--dampf);
+    }
+    .yt-stage iframe {
+      display: block;
+      width: 100%;
+      height: 100%;
+      border: 0;
+    }
+    .yt-caption {
+      margin: 6px 0 0;
+      font-size: 0.78rem;
+      color: var(--muted);
+      display: flex;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .yt-caption a { color: var(--dampf); }
   </style>
 </head>
 <body>
@@ -505,6 +584,19 @@
     <section class="launch-card">
       <h1>AprilTag → WebXR Anchor</h1>
       <p class="lead">Keep the flat AprilTag L-angle stationary at 1:1 scale, tap <strong>Enter AR</strong>, and follow the 3D spatial halo.</p>
+
+      <div class="yt-demo">
+        <div class="yt-stage" id="ytStage">
+          <button type="button" class="yt-poster" id="ytLoadBtn" aria-label="Play Quest 3 demo video on YouTube">
+            <img src="https://img.youtube.com/vi/mRsKx-KSyAc/maxresdefault.jpg" alt="Multi-Object 6DoF AprilTag Tracking on Meta Quest 3" loading="lazy">
+            <span class="yt-play-pill">▶ Watch Quest 3 Demo</span>
+          </button>
+        </div>
+        <p class="yt-caption">
+          <span>Recorded on Meta Quest 3 · Hand tracking, zero controllers</span>
+          <a href="https://youtu.be/mRsKx-KSyAc" target="_blank" rel="noopener">Open on YouTube ↗</a>
+        </p>
+      </div>
 
       <div class="no-ar-card" id="noArCard">
         <h2>Start this in AR</h2>
@@ -538,7 +630,7 @@
         <button id="end" class="btn-secondary" disabled hidden>Exit AR</button>
       </div>
 
-      <p class="angle-note">Need the L-angle? <a href="../apriltag/examples/target.html" target="_blank" rel="noopener">Screen (larger than A4)</a> · <a href="../apriltag/examples/target.html?mode=tablet" target="_blank" rel="noopener">Tablet (smaller)</a></p>
+      <p class="angle-note">Need the L-angle? <a href="../apriltag/examples/target.html" target="_blank" rel="noopener">Screen (larger than A4)</a> · <a href="../apriltag/examples/target.html?mode=tablet" target="_blank" rel="noopener">Tablet (smaller)</a> · <a href="https://youtu.be/mRsKx-KSyAc" target="_blank" rel="noopener">🎬 Demo video</a></p>
       <p id="status" role="status">Loading…</p>
       <p class="exit-hint">Exit AR anytime: Right-hand Meta gesture (palm toward you + pinch), or hold Left Thumbstick / <code>B</code> / <code>Y</code> for 1.4 s.</p>
 
@@ -638,6 +730,17 @@
         document.body.classList.remove('needs-angle-ack');
         var enter = document.getElementById('enter');
         if (enter && !enter.disabled) enter.click(); // same user gesture -> straight into AR
+      });
+      var ytBtn = document.getElementById('ytLoadBtn');
+      if (ytBtn) ytBtn.addEventListener('click', function () {
+        var stage = document.getElementById('ytStage');
+        if (!stage) return;
+        var iframe = document.createElement('iframe');
+        iframe.src = 'https://www.youtube-nocookie.com/embed/mRsKx-KSyAc?autoplay=1&rel=0';
+        iframe.title = 'Multi-Object 6DoF AprilTag Tracking in WebXR — Quest 3';
+        iframe.allow = 'accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share';
+        iframe.allowFullscreen = true;
+        stage.replaceChildren(iframe);
       });
     })();
   </script>
