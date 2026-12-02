@@ -1,8 +1,10 @@
 # WebXR Spatial Toolbox
 
-**[Launch the Quest 3 demo → q3.mess.engineering](https://q3.mess.engineering/)**
+**[Launch the Quest 3 demo → q3.mess.engineering](https://q3.mess.engineering/)** · **[🎬 Watch it in action on Quest 3 (YouTube)](https://youtu.be/mRsKx-KSyAc)**
 
-[![Preview of the Quest 3 AR demo](examples/assets/quest_demo_preview.png)](https://q3.mess.engineering/)
+[![Multi-Object 6DoF AprilTag Tracking in WebXR — No Controllers, Just Hands | Quest 3](https://img.youtube.com/vi/mRsKx-KSyAc/maxresdefault.jpg)](https://youtu.be/mRsKx-KSyAc)
+
+*Recorded on Meta Quest 3 (passthrough + hand tracking, zero controllers). Ready to try it yourself? Open [q3.mess.engineering](https://q3.mess.engineering/) in the Meta Quest Browser.*
 
 **Track the object. Not the controller.** Attach a printed tag to a real object and move it across your table. Watch its trail hang in the room, measure between positions, or mark out a perimeter and see its edges light up as a forcefield. Runs in the Meta Quest Browser with hand tracking.
 
